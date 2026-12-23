@@ -1,0 +1,27 @@
+# -*- mode: ruby -*-
+# Copied into each lab by wazuh-lab. The machines come from lab.json, next to this file.
+require "json"
+
+lab = JSON.parse(File.read(File.join(__dir__, "lab.json")))
+
+Vagrant.configure("2") do |config|
+  config.vm.box = lab["box"]
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  lab["machines"].each do |machine|
+    config.vm.define machine["name"] do |node|
+      node.vm.hostname = machine["name"]
+      node.vm.network "private_network",
+        ip: machine["ip"],
+        libvirt__network_name: "wazuh-lab-#{lab['name']}",
+        libvirt__dhcp_enabled: false
+
+      node.vm.provider "libvirt" do |libvirt|
+        libvirt.default_prefix = "wazuh-lab-#{lab['name']}-"
+        libvirt.cpus = machine["cpus"]
+        libvirt.memory = machine["memory_mb"]
+        libvirt.machine_virtual_size = machine["disk_gb"]
+      end
+    end
+  end
+end

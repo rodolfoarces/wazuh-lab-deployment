@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""Deploy Wazuh lab environments on local VMs with Vagrant (libvirt) and wazuh-ansible."""
+
+import argparse
+import base64
+import ipaddress
+import json
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent
+HOME = Path(os.environ.get("WAZUH_LAB_HOME") or Path.home() / ".local/share/wazuh-lab")
+LABS = HOME / "labs"
+
+DEFAULT_BOX = "cloud-image/ubuntu-24.04"
+DEFAULT_REF = "v5.0.0"
+ANSIBLE_URL = "https://github.com/wazuh/wazuh-ansible.git"
+SUBNETS = [ipaddress.ip_network(f"10.77.{n}.0/24") for n in range(1, 255)]
+
+# `hosts` lists the (inventory group, inventory host) pairs that run on the machine. wazuh-ansible
+# wants one host name per component, so a machine with two components appears under two names.
+TOPOLOGIES = {
+    "aio": {
+        "description": "One VM with the Wazuh indexer, manager and dashboard",
+        "playbook": "wazuh-aio.yml",
+        "machines": [
+            {"name": "wazuh", "cpus": 4, "memory_mb": 8192, "disk_gb": 60,
+             "hosts": [["aio", "wazuh"]]},
+        ],
+    },
+    "distributed": {
+        "description": "Two VMs: the Wazuh manager, and the Wazuh indexer with the dashboard",
+        "playbook": "wazuh-distributed.yml",
+        "machines": [
+            {"name": "manager", "cpus": 2, "memory_mb": 4096, "disk_gb": 40,
+             "hosts": [["managers", "manager"]]},
+            {"name": "indexer-dashboard", "cpus": 4, "memory_mb": 8192, "disk_gb": 60,
+             "hosts": [["indexers", "indexer"], ["dashboards", "dashboard"]]},
+        ],
+    },
+}
+COMPONENT_GROUPS = {
+    "indexer": ("aio", "indexers"),
+    "manager": ("aio", "managers"),
+    "dashboard": ("aio", "dashboards"),
+}
+
+
+class LabError(Exception):
+    """A problem to report to the user without a traceback."""
+
+
+# --- lab state -------------------------------------------------------------------------------
+
+
+def lab_dir(name):
+    return LABS / name
+
+
+def load_lab(name):
+    path = lab_dir(name) / "lab.json"
+    if not path.is_file():
+        raise LabError(f"There is no lab named '{name}'. See: wazuh-lab list")
+    return json.loads(path.read_text())
+
+
+def all_labs():
+    return [json.loads(p.read_text()) for p in sorted(LABS.glob("*/lab.json"))]
+
+
+def component_ip(lab, component):
+    for machine in lab["machines"]:
+        if any(group in COMPONENT_GROUPS[component] for group, _ in machine["hosts"]):
+            return machine["ip"]
+    raise LabError(f"The lab has no {component}")
+
+
+def read_password(lab, key):
+    path = lab_dir(lab["name"]) / "wazuh-ansible/deployment-credentials" / key
+    if not path.is_file():
+        raise LabError(f"{lab['name']} has no passwords yet: Wazuh is not deployed. "
+                       f"Run: wazuh-lab up {lab['name']}")
+    return path.read_text().strip()
+
+
+# --- building a lab --------------------------------------------------------------------------
+
+
+def valid_name(name):
+    # Also a libvirt domain and network name.
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?", name):
+        raise argparse.ArgumentTypeError(
+            "use up to 30 lower case letters, digits and hyphens, without a hyphen at the ends")
+    return name
+
+
+def memory_override(text):
+    machine, _, value = text.rpartition("=")
+    if not value.isdigit() or int(value) < 1024:
+        raise argparse.ArgumentTypeError("use MB or MACHINE=MB, with at least 1024")
+    return machine, int(value)
+
+
+def host_networks():
+    """Networks this host already routes to, so that a lab does not shadow one of them."""
+    routes = json.loads(output(["ip", "-j", "-4", "route"]))
+    return [ipaddress.ip_network(r["dst"], strict=False) for r in routes if r["dst"] != "default"]
+
+
+def pick_subnet(requested, labs, routes):
+    used = [ipaddress.ip_network(lab["subnet"]) for lab in labs] + routes
+    for subnet in [requested] if requested else SUBNETS:
+        if not any(subnet.overlaps(other) for other in used):
+            return subnet
+    raise LabError(f"The subnet {requested} is already in use on this host" if requested
+                   else "No free 10.77.x.0/24 subnet is left. Pass one with --subnet")
+
+
+def build_lab(name, topology, subnet, box, ref, memory=()):
+    machines = json.loads(json.dumps(TOPOLOGIES[topology]["machines"]))
+    names = [m["name"] for m in machines]
+    for target, value in memory:
+        if target and target not in names:
+            raise LabError(f"--memory: '{target}' is not a machine of {topology} "
+                           f"({', '.join(names)})")
+        for machine in machines:
+            if target in ("", machine["name"]):
+                machine["memory_mb"] = value
+    for offset, machine in enumerate(machines, start=10):
+        machine["ip"] = str(subnet[offset])
+    return {"name": name, "topology": topology, "subnet": str(subnet), "box": box,
+            "ansible_ref": ref, "machines": machines}
+
+
+def render_inventory(lab):
+    base = lab_dir(lab["name"])
+    groups = {}
+    for machine in lab["machines"]:
+        key = base / ".vagrant/machines" / machine["name"] / "libvirt/private_key"
+        for group, host in machine["hosts"]:
+            groups.setdefault(group, []).append(
+                f"{host} ansible_host={machine['ip']} private_ip={machine['ip']} "
+                f"ansible_ssh_private_key_file='{key}'")
+    lines = []
+    for group, hosts in groups.items():
+        lines += [f"[{group}]", *hosts, ""]
+    lines += ["[all:vars]", "ansible_user=vagrant",
+              "ansible_ssh_common_args='-o StrictHostKeyChecking=accept-new "
+              f"-o UserKnownHostsFile=\"{base / 'known_hosts'}\"'", ""]
+    return "\n".join(lines)
+
+
+def fetch_ansible(ref, dest):
+    """Clone wazuh-ansible at `ref`, from a local clone when it has it, or else from GitHub.
+
+    Every lab gets its own copy: the playbooks keep the passwords and the CA in their folder.
+    """
+    configured = os.environ.get("WAZUH_ANSIBLE_REPO")
+    sources = [configured] if configured else [str(REPO.parent / "wazuh-ansible"), ANSIBLE_URL]
+    for source in sources:
+        if source != ANSIBLE_URL and not configured and not Path(source).is_dir():
+            continue
+        url = Path(source).resolve().as_uri() if Path(source).is_dir() else source
+        result = subprocess.run(
+            ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1",
+             "--branch", ref, url, str(dest)], capture_output=True, text=True)
+        if result.returncode == 0:
+            print(f"wazuh-ansible {ref} from {source}")
+            return
+        shutil.rmtree(dest, ignore_errors=True)
+    raise LabError(f"Could not get wazuh-ansible {ref}: {result.stderr.strip()}")
+
+
+# --- running things --------------------------------------------------------------------------
+
+
+def output(command):
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+
+def step(text):
+    print(f"\n==> {text}", flush=True)
+
+
+def vagrant(lab, *args, check=True):
+    env = {**os.environ, "VAGRANT_CWD": str(lab_dir(lab["name"])),
+           "VAGRANT_DEFAULT_PROVIDER": "libvirt"}
+    code = subprocess.run(["vagrant", *args], env=env).returncode
+    if check and code:
+        raise LabError(f"vagrant {args[0]} failed (exit code {code})")
+    return code
+
+
+def machine_states(lab):
+    env = {**os.environ, "VAGRANT_CWD": str(lab_dir(lab["name"]))}
+    result = subprocess.run(["vagrant", "status", "--machine-readable"], env=env,
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise LabError(f"vagrant status failed: {result.stderr.strip()}")
+    return parse_states(result.stdout)
+
+
+def parse_states(text):
+    states = {}
+    for line in text.splitlines():
+        fields = line.split(",")
+        if len(fields) > 3 and fields[2] == "state":
+            states[fields[1]] = fields[3]
+    return states
+
+
+def available_memory_mb():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) // 1024
+    return 0
+
+
+def check_memory(lab, force):
+    states = machine_states(lab)
+    needed = sum(m["memory_mb"] for m in lab["machines"] if states.get(m["name"]) != "running")
+    free = available_memory_mb()
+    if needed > free and not force:
+        raise LabError(f"The machines to start need {needed} MB of memory and this host has "
+                       f"{free} MB available. Stop another lab, or use --force")
+
+
+# --- checks ----------------------------------------------------------------------------------
+
+
+def http_status(url, user=None, password=None, method="GET"):
+    # Lab certificates come from the lab's own CA, and the requests stay on this host.
+    context = ssl._create_unverified_context()
+    request = urllib.request.Request(url, method=method)
+    if user:
+        token = base64.b64encode(f"{user}:{password}".encode()).decode()
+        request.add_header("Authorization", f"Basic {token}")
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                             urllib.request.HTTPSHandler(context=context))
+        with opener.open(request, timeout=10) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, b""
+    except OSError as error:
+        return None, str(getattr(error, "reason", error)).encode()
+
+
+def verify_lab(lab):
+    """(check, passed, detail) for each Wazuh component, signing in with the lab's passwords."""
+    admin = read_password(lab, "WAZUH_INDEXER_ADMIN_PASSWORD")
+    api = read_password(lab, "WAZUH_MANAGER_API_PASSWORD")
+    results = []
+
+    code, body = http_status(f"https://{component_ip(lab, 'indexer')}:9200/_cluster/health",
+                             "admin", admin)
+    health = json.loads(body).get("status") if code == 200 else None
+    results.append(("indexer", health in ("green", "yellow"),
+                    f"cluster {health}" if health else describe(code, body)))
+
+    code, body = http_status(
+        f"https://{component_ip(lab, 'manager')}:55000/security/user/authenticate",
+        "wazuh", api, method="POST")
+    results.append(("manager API", code == 200, "signed in" if code == 200
+                    else describe(code, body)))
+
+    code, body = http_status(f"https://{component_ip(lab, 'dashboard')}/api/status",
+                             "admin", admin)
+    state = None
+    if code == 200:
+        state = json.loads(body).get("status", {}).get("overall", {}).get("state")
+    results.append(("dashboard", state == "green", f"status {state}" if state
+                    else describe(code, body)))
+    return results
+
+
+def describe(code, body):
+    return f"HTTP {code}" if code else body.decode(errors="replace")
+
+
+def doctor_checks():
+    def runs(*command):
+        try:
+            return subprocess.run(command, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def ok(result):
+        return result is not None and result.returncode == 0
+
+    yield ("KVM", os.access("/dev/kvm", os.R_OK | os.W_OK),
+           "enable virtualization in the firmware, and add your user to the kvm group")
+    yield ("libvirt", ok(runs("virsh", "-c", "qemu:///system", "list")),
+           "install libvirt-daemon-system, and add your user to the libvirt group")
+    yield ("Vagrant", ok(runs("vagrant", "--version")),
+           "install it from https://developer.hashicorp.com/vagrant/install")
+    plugins = runs("vagrant", "plugin", "list")
+    yield ("vagrant-libvirt", ok(plugins) and "vagrant-libvirt" in plugins.stdout,
+           "install libvirt-dev and ruby-dev, then: vagrant plugin install vagrant-libvirt")
+    yield ("Ansible", ok(runs("ansible-playbook", "--version")), "install ansible")
+    yield ("community.general",
+           ok(runs("ansible-doc", "-t", "lookup", "community.general.random_string")),
+           "ansible-galaxy collection install community.general")
+    for tool in ("git", "openssl", "ssh"):
+        yield (tool, shutil.which(tool) is not None, f"install {tool}")
+
+
+# --- commands --------------------------------------------------------------------------------
+
+
+def cmd_doctor(_args):
+    passed = True
+    for name, ok, fix in doctor_checks():
+        print(f"  {'ok     ' if ok else 'MISSING'}  {name}" + ("" if ok else f": {fix}"))
+        passed = passed and ok
+    print(f"\n  {available_memory_mb()} MB of memory available")
+    return 0 if passed else 1
+
+
+def cmd_up(args):
+    base = lab_dir(args.name)
+    if (base / "lab.json").is_file():
+        lab = load_lab(args.name)
+        if any(v is not None for v in (args.topology, args.subnet, args.box, args.ref)) \
+                or args.memory:
+            raise LabError(f"The lab '{args.name}' already exists, so its settings cannot change. "
+                           "Run 'up' without options to resume it, or destroy it first")
+    else:
+        lab = build_lab(args.name, args.topology or "aio",
+                        pick_subnet(args.subnet, all_labs(), host_networks()),
+                        args.box or DEFAULT_BOX, args.ref or DEFAULT_REF, args.memory)
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copy(REPO / "templates/Vagrantfile", base / "Vagrantfile")
+        (base / "lab.json").write_text(json.dumps(lab, indent=2) + "\n")
+
+    playbooks = base / "wazuh-ansible"
+    if not playbooks.is_dir():
+        step("Getting the playbooks")
+        fetch_ansible(lab["ansible_ref"], playbooks)
+        (playbooks / "deployment-config-files").mkdir(mode=0o700, exist_ok=True)
+
+    check_memory(lab, args.force)
+    step(f"Starting {len(lab['machines'])} machine(s)")
+    vagrant(lab, "up")
+
+    step("Installing Wazuh")
+    (playbooks / "inventory.ini").write_text(render_inventory(lab))
+    code = subprocess.run(["ansible-playbook", TOPOLOGIES[lab["topology"]]["playbook"]],
+                          cwd=playbooks).returncode
+    if code:
+        raise LabError(f"The playbook failed (exit code {code}). The machines are still there: "
+                       f"run 'wazuh-lab up {lab['name']}' to try again")
+
+    step("Checking Wazuh")
+    code = print_verification(lab, wait=120)
+    print_access(lab)
+    return code
+
+
+def print_verification(lab, wait=0):
+    """Print each check. Services can take a while to answer, so retry for `wait` seconds."""
+    deadline = time.monotonic() + wait
+    while True:
+        results = verify_lab(lab)
+        if all(ok for _, ok, _ in results) or time.monotonic() >= deadline:
+            break
+        time.sleep(5)
+    for name, ok, detail in results:
+        print(f"  {'ok    ' if ok else 'FAILED'}  {name}: {detail}")
+    return 0 if all(ok for _, ok, _ in results) else 1
+
+
+def print_access(lab):
+    print(f"\nDashboard:  https://{component_ip(lab, 'dashboard')}  (user: admin)")
+    print(f"Passwords:  wazuh-lab credentials {lab['name']}")
+    for machine in lab["machines"]:
+        print(f"SSH:        wazuh-lab ssh {lab['name']} {machine['name']}")
+
+
+def cmd_list(_args):
+    labs = all_labs()
+    if not labs:
+        print("No labs. Create one with: wazuh-lab up NAME --topology aio")
+    for lab in labs:
+        memory = sum(m["memory_mb"] for m in lab["machines"])
+        print(f"{lab['name']:<20} {lab['topology']:<12} {lab['ansible_ref']:<10} "
+              f"{lab['subnet']:<16} {memory} MB")
+
+
+def cmd_status(args):
+    lab = load_lab(args.name)
+    states = machine_states(lab)
+    for machine in lab["machines"]:
+        print(f"  {machine['name']:<20} {machine['ip']:<14} "
+              f"{states.get(machine['name'], 'unknown')}")
+    if any(states.get(m["name"]) != "running" for m in lab["machines"]):
+        return 1
+    return print_verification(lab)
+
+
+def cmd_credentials(args):
+    lab = load_lab(args.name)
+    print(f"Dashboard and indexer:  admin / {read_password(lab, 'WAZUH_INDEXER_ADMIN_PASSWORD')}")
+    print(f"Manager API:            wazuh / {read_password(lab, 'WAZUH_MANAGER_API_PASSWORD')}")
+
+
+def cmd_ssh(args):
+    lab = load_lab(args.name)
+    machine = args.machine or lab["machines"][0]["name"]
+    return vagrant(lab, "ssh", machine, check=False)
+
+
+def cmd_stop(args):
+    vagrant(load_lab(args.name), "halt")
+
+
+def cmd_start(args):
+    lab = load_lab(args.name)
+    check_memory(lab, args.force)
+    vagrant(lab, "up", "--no-provision")
+    step("Checking Wazuh")
+    return print_verification(lab, wait=300)
+
+
+def cmd_destroy(args):
+    lab = load_lab(args.name)
+    if not args.yes:
+        machines = ", ".join(m["name"] for m in lab["machines"])
+        answer = input(f"Delete the lab '{lab['name']}' ({machines}), with its disks and "
+                       "passwords? This cannot be undone. [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Nothing was deleted")
+            return 1
+    vagrant(lab, "destroy", "--force")
+    shutil.rmtree(lab_dir(lab["name"]))
+    print(f"Deleted the lab '{lab['name']}'")
+
+
+def subnet_argument(text):
+    try:
+        subnet = ipaddress.ip_network(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error))
+    if subnet.version != 4 or subnet.prefixlen > 24 or not subnet.is_private:
+        raise argparse.ArgumentTypeError("use a private IPv4 network, /24 or larger")
+    return subnet
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="wazuh-lab", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def command(name, function, text, lab=True):
+        sub = commands.add_parser(name, help=text, description=text)
+        sub.set_defaults(function=function)
+        if lab:
+            sub.add_argument("name", type=valid_name, help="lab name")
+        return sub
+
+    command("doctor", cmd_doctor, "Check that this host can run labs", lab=False)
+    up = command("up", cmd_up, "Create a lab, or resume one whose deployment did not finish")
+    up.add_argument("-t", "--topology", choices=TOPOLOGIES, help="default: aio. " + "; ".join(
+        f"{name}: {t['description']}" for name, t in TOPOLOGIES.items()))
+    up.add_argument("--memory", type=memory_override, action="append", default=[],
+                    metavar="[MACHINE=]MB", help="memory of every machine, or of one (repeatable)")
+    up.add_argument("--subnet", type=subnet_argument, help="default: a free 10.77.x.0/24")
+    up.add_argument("--box", help=f"Vagrant box with a libvirt version (default: {DEFAULT_BOX})")
+    up.add_argument("--ref", help=f"wazuh-ansible 5.x tag or branch (default: {DEFAULT_REF})")
+    up.add_argument("--force", action="store_true", help="skip the memory check")
+    command("list", cmd_list, "List the labs", lab=False)
+    command("status", cmd_status, "Show the machines of a lab, and check Wazuh")
+    command("credentials", cmd_credentials, "Print the passwords of a lab")
+    command("ssh", cmd_ssh, "Open a shell on a machine").add_argument("machine", nargs="?")
+    command("stop", cmd_stop, "Shut the machines down, keeping their disks")
+    command("start", cmd_start, "Start a stopped lab").add_argument(
+        "--force", action="store_true", help="skip the memory check")
+    command("destroy", cmd_destroy, "Delete a lab and its disks").add_argument(
+        "-y", "--yes", action="store_true", help="do not ask")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        return args.function(args) or 0
+    except LabError as error:
+        print(f"wazuh-lab: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
