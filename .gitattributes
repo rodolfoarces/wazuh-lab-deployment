@@ -1,0 +1,3 @@
+# The machines read these files, and they are Linux also when the host is Windows.
+* text=auto eol=lf
+*.cmd text eol=crlf

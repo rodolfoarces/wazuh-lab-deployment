@@ -1,0 +1,35 @@
+---
+# Settings of a lab for the 4.x playbooks of wazuh-ansible, given as extra variables so that they replace the
+# example values of those playbooks. wazuh-lab writes the passwords next to the inventory, one file per key.
+
+indexer_ip: "{{ hostvars[(groups['aio'] | default(groups['wi_cluster'])) | first].private_ip }}"
+manager_ip: "{{ hostvars[(groups['aio'] | default(groups['managers'])) | first].private_ip }}"
+credentials: "{{ inventory_dir }}/deployment-credentials"
+
+# One certificate for the indexer and the dashboard, and one for the manager.
+instances:
+  node1: {name: node-1, ip: "{{ indexer_ip }}", role: indexer}
+  node2: {name: node-2, ip: "{{ manager_ip }}", role: wazuh}
+indexer_node_name: node-1
+dashboard_node_name: node-1
+filebeat_node_name: node-2
+
+single_node: true
+minimum_master_nodes: 1
+indexer_network_host: "{{ indexer_ip }}"
+indexer_cluster_nodes: ["{{ indexer_ip }}"]
+filebeat_output_indexer_hosts: ["{{ indexer_ip }}"]
+
+indexer_admin_password: "{{ lookup('file', credentials ~ '/WAZUH_INDEXER_ADMIN_PASSWORD') }}"
+indexer_security_password: "{{ indexer_admin_password }}"
+dashboard_password: "{{ lookup('file', credentials ~ '/WAZUH_INDEXER_KIBANASERVER_PASSWORD') }}"
+
+# The roles cannot set the passwords of the Wazuh server API: wazuh-4-passwords.yml does, at the end.
+api_password: "{{ lookup('file', credentials ~ '/WAZUH_MANAGER_API_PASSWORD') }}"
+wui_password: "{{ lookup('file', credentials ~ '/WAZUH_MANAGER_WUI_PASSWORD') }}"
+wazuh_api_credentials:
+  - id: default
+    url: "https://{{ manager_ip }}"
+    port: 55000
+    username: wazuh-wui
+    password: "{{ wui_password }}"

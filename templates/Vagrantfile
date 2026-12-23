@@ -1,0 +1,44 @@
+# -*- mode: ruby -*-
+# Copied into each lab by wazuh-lab. The machines come from lab.json, next to this file.
+require "json"
+
+lab = JSON.parse(File.read(File.join(__dir__, "lab.json")))
+
+Vagrant.configure("2") do |config|
+  config.vm.box = lab["box"]
+  # The indexer can need more than the default 60 seconds to close its data. After this, power is cut.
+  config.vm.graceful_halt_timeout = 300
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  lab["machines"].each do |machine|
+    config.vm.define machine["name"] do |node|
+      node.vm.hostname = machine["name"]
+      node.vm.network "private_network",
+        ip: machine["ip"],
+        libvirt__network_name: "wazuh-lab-#{lab['name']}",
+        libvirt__dhcp_enabled: false
+
+      node.vm.provider "libvirt" do |libvirt|
+        libvirt.default_prefix = "wazuh-lab-#{lab['name']}-"
+        libvirt.cpus = machine["cpus"]
+        libvirt.memory = machine["memory_mb"]
+        libvirt.machine_virtual_size = machine["disk_gb"]
+      end
+
+      node.vm.provider "virtualbox" do |virtualbox, override|
+        virtualbox.name = "wazuh-lab-#{lab['name']}-#{machine['name']}"
+        virtualbox.cpus = machine["cpus"]
+        virtualbox.memory = machine["memory_mb"]
+        virtualbox.check_guest_additions = false
+        virtualbox.default_nic_type = "virtio"
+        # The Ubuntu box says its system is unknown, and leaves out what Linux needs to start with
+        # several CPUs. This is for Intel and AMD: VirtualBox on ARM has neither of the two.
+        if RbConfig::CONFIG["host_cpu"] =~ /x86_64|x64|amd64/i
+          virtualbox.customize ["modifyvm", :id, "--ostype", "Ubuntu_64", "--ioapic", "on",
+                                "--paravirtprovider", "kvm"]
+        end
+        override.vm.disk :disk, size: "#{machine['disk_gb']}GB", primary: true
+      end
+    end
+  end
+end
