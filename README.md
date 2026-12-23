@@ -1,7 +1,8 @@
 # wazuh-lab-deployment
 
 `wazuh-lab` deploys Wazuh 5.x and 4.x lab environments on local virtual machines. Vagrant creates the machines on
-KVM/libvirt, and [wazuh-ansible](https://github.com/wazuh/wazuh-ansible) installs Wazuh on them.
+KVM/libvirt, and [wazuh-ansible](https://github.com/wazuh/wazuh-ansible) installs Wazuh on them. Ansible runs inside
+the lab, so this host does not need it.
 
 The default topology is `aio`. Use `distributed` when a lab needs the manager on its own machine.
 
@@ -19,14 +20,13 @@ A Linux host with KVM, and:
 
 - libvirt, with your user in the `kvm` and `libvirt` groups
 - [Vagrant](https://developer.hashicorp.com/vagrant/install) with the `vagrant-libvirt` plugin
-- Ansible with the `community.general` collection (the `ansible` package has both)
-- Python 3.11 or later, Git, OpenSSL and an SSH client
+- Python 3.12 or later, and an SSH client
 - Internet access
 
 On Ubuntu, once Vagrant is installed from HashiCorp's repository:
 
 ```bash
-sudo apt install libvirt-daemon-system libvirt-dev ruby-dev build-essential ansible git
+sudo apt install libvirt-daemon-system libvirt-dev ruby-dev build-essential
 ```
 
 ```bash
@@ -79,16 +79,33 @@ packages takes longer than downloading them.
 The cache only holds `.deb` packages, for boxes based on Debian or Ubuntu. Other downloads, such as the
 playbooks and the Ubuntu packages, still need Internet access.
 
+### Stopping a lab and coming back to it
+
+```bash
+./wazuh-lab stop demo
+```
+
+```bash
+./wazuh-lab start demo
+```
+
+A stopped lab uses no memory or CPU, only disk space. It keeps its disks, address and passwords for as long as you
+want, so everything you changed inside its machines is there when you start it again.
+
+`up` on a lab that is already deployed only starts it too. `up demo --redeploy` runs the playbooks again, which can
+undo changes made to the Wazuh configuration.
+
 ### Commands
 
 | Command | What it does |
 |---|---|
-| `list` | Lists the labs |
+| `list` | Lists the labs, and whether they are running or stopped |
 | `status NAME` | Shows the machines, and checks the indexer, the manager API and the dashboard |
 | `credentials NAME` | Prints the passwords |
 | `ssh NAME [MACHINE]` | Opens a shell on a machine (default: the first one) |
 | `cache` | Lists the cached packages, or deletes them with `--clear` |
-| `stop NAME` / `start NAME` | Shuts the machines down, or starts them again |
+| `stop NAME` | Shuts the machines down, keeping everything in them |
+| `start NAME` | Starts a stopped lab as it was, and checks Wazuh |
 | `destroy NAME` | Deletes the machines, their disks and the passwords |
 
 Options of `up` for a new lab:
@@ -109,7 +126,14 @@ Each lab has a folder in `~/.local/share/wazuh-lab/labs/` (set `WAZUH_LAB_HOME` 
 `Vagrantfile`, its own copy of wazuh-ansible, and its passwords and CA. Do not delete that folder by hand:
 use `destroy`, which also removes the machines.
 
-`up` downloads wazuh-ansible from GitHub, at the tag of the lab's Wazuh version.
+## How a deployment works
+
+1. `up` downloads wazuh-ansible from GitHub, at the tag of the lab's Wazuh version, and the Wazuh packages.
+2. Vagrant creates the machines.
+3. The machine with the manager gets Ansible in a Python virtual environment, and runs the playbooks from there.
+   In a distributed lab it reaches the other machine over SSH.
+4. The passwords and the CA are copied to the lab's folder on this host. Ansible, the playbooks and the keys are
+   then removed from the machine. If the deployment fails they stay, and running `up` again resumes it.
 
 Labs run the playbooks of wazuh-ansible as they are:
 

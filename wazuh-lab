@@ -5,17 +5,20 @@ import argparse
 import base64
 import gzip
 import hashlib
+import io
 import ipaddress
 import json
 import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import ssl
 import string
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -27,10 +30,11 @@ REPO = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("WAZUH_LAB_HOME") or Path.home() / ".local/share/wazuh-lab")
 LABS = HOME / "labs"
 CACHE = HOME / "cache"
+WORK = "/home/vagrant/wazuh-lab"  # on the machine that runs Ansible, during a deployment
 
 DEFAULT_BOX = "cloud-image/ubuntu-24.04"
 DEFAULT_REF = "v5.0.0"
-ANSIBLE_URL = "https://github.com/wazuh/wazuh-ansible.git"
+ANSIBLE_URL = "https://github.com/wazuh/wazuh-ansible"
 PACKAGES_URL = "https://packages.wazuh.com"
 URLS_FILE = "roles/vars/artifact_urls.yaml"  # in wazuh-ansible 5.x
 SUBNETS = [ipaddress.ip_network(f"10.77.{n}.0/24") for n in range(1, 255)]
@@ -60,6 +64,8 @@ COMPONENT_GROUPS = {
     "manager": ("aio", "managers"),
     "dashboard": ("aio", "dashboards", "wi_cluster"),
 }
+# What the playbooks create in the folder of wazuh-ansible and need again: passwords and certificates.
+STATE = ("deployment-credentials", "deployment-config-files", "playbooks/indexer")
 PLAYBOOKS_4 = {
     "aio": ["wazuh-single.yml"],
     "distributed": ["wazuh-indexer.yml", "wazuh-manager-oss.yml", "wazuh-dashboard.yml"],
@@ -85,6 +91,10 @@ def load_lab(name):
     if not path.is_file():
         raise LabError(f"There is no lab named '{name}'. See: wazuh-lab list")
     return json.loads(path.read_text())
+
+
+def save_lab(lab):
+    (lab_dir(lab["name"]) / "lab.json").write_text(json.dumps(lab, indent=2) + "\n")
 
 
 def all_labs():
@@ -159,11 +169,12 @@ def latest_tag(version, tags):
 def resolve_version(version):
     if version.count(".") == 2:
         return f"v{version}"
-    result = subprocess.run(["git", "ls-remote", "--tags", "--refs", ANSIBLE_URL,
-                             f"v{version}.*"], capture_output=True, text=True)
-    if result.returncode:
-        raise LabError(f"Could not list the versions in {ANSIBLE_URL}: {result.stderr.strip()}")
-    return latest_tag(version, re.findall(r"refs/tags/(\S+)", result.stdout))
+    try:
+        with fetch(f"{ANSIBLE_URL}.git/info/refs?service=git-upload-pack") as reply:
+            refs = reply.read().decode(errors="replace")
+    except OSError as error:
+        raise LabError(f"Could not list the versions in {ANSIBLE_URL}: {error}")
+    return latest_tag(version, re.findall(r"refs/tags/(\S+)", refs))
 
 
 def is_wazuh_4(ref):
@@ -198,36 +209,47 @@ def build_lab(name, topology, subnet, box, ref, memory=()):
             "ansible_ref": ref, "machines": machines}
 
 
+def controller(lab):
+    """The machine that runs Ansible: the one with the manager."""
+    return next(m for m in lab["machines"] if m["ip"] == component_ip(lab, "manager"))
+
+
+def machine_key(lab, machine):
+    return lab_dir(lab["name"]) / ".vagrant/machines" / machine["name"] / "libvirt/private_key"
+
+
 def render_inventory(lab):
-    base = lab_dir(lab["name"])
     groups = {}
     for machine in lab["machines"]:
-        key = base / ".vagrant/machines" / machine["name"] / "libvirt/private_key"
+        connection = ("ansible_connection=local" if machine == controller(lab) else
+                      f"ansible_ssh_private_key_file={WORK}/keys/{machine['name']}")
         for group, host in machine["hosts"]:
             groups.setdefault(group, []).append(
-                f"{host} ansible_host={machine['ip']} private_ip={machine['ip']} "
-                f"ansible_ssh_private_key_file='{key}'")
+                f"{host} ansible_host={machine['ip']} private_ip={machine['ip']} {connection}")
     lines = []
     for group, hosts in groups.items():
         lines += [f"[{group}]", *hosts, ""]
     lines += ["[all:vars]", "ansible_user=vagrant",
               "ansible_ssh_common_args='-o StrictHostKeyChecking=accept-new "
-              f"-o UserKnownHostsFile=\"{base / 'known_hosts'}\"'", ""]
+              f"-o UserKnownHostsFile={WORK}/known_hosts'", ""]
     return "\n".join(lines)
 
 
 def fetch_ansible(ref, dest):
-    """Download wazuh-ansible at `ref`.
+    """Download wazuh-ansible at `ref`, a tag or a branch.
 
     Every lab gets its own copy: the playbooks keep the passwords and the CA in their folder.
     """
-    result = subprocess.run(
-        ["git", "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1",
-         "--branch", ref, ANSIBLE_URL, str(dest)], capture_output=True, text=True)
-    if result.returncode:
-        shutil.rmtree(dest, ignore_errors=True)
-        raise LabError(f"Could not download wazuh-ansible {ref}: {result.stderr.strip()}")
-    print(f"wazuh-ansible {ref} from {ANSIBLE_URL}")
+    url = f"{ANSIBLE_URL}/archive/{ref}.tar.gz"
+    with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+        try:
+            with fetch(url) as reply, tarfile.open(fileobj=io.BytesIO(reply.read())) as archive:
+                archive.extractall(folder, filter="data")
+        except (OSError, tarfile.TarError) as error:
+            raise LabError(f"Could not download wazuh-ansible {ref} from {url}: {error}")
+        [top] = Path(folder).iterdir()
+        top.rename(dest)
+    print(f"  wazuh-ansible {ref}")
 
 
 def generate_password():
@@ -358,12 +380,12 @@ def cache_packages(lab, playbooks):
         return {c: [f.result() for f in group] for c, group in files.items()}, listing
 
 
-def packages_by_host(lab, files):
-    """The cached files that each inventory host installs."""
-    return {host: [file for component, groups in COMPONENT_GROUPS.items()
-                   for g, h in machine["hosts"] if h == host and g in groups
-                   for file in files[component]]
-            for machine in lab["machines"] for _, host in machine["hosts"]}
+def packages_by_machine(lab, files):
+    """The cached files that each machine installs."""
+    return {machine["name"]: [file for component, groups in COMPONENT_GROUPS.items()
+                              if any(group in groups for group, _ in machine["hosts"])
+                              for file in files[component]]
+            for machine in lab["machines"]}
 
 
 def local_urls(listing, files, folder):
@@ -393,18 +415,95 @@ def vagrant(lab, *args, check=True):
     return code
 
 
-def ansible(folder, *arguments, **variables):
-    # The default of Ansible without -C: compression only slows down the copy of the packages.
-    env = {"ANSIBLE_SSH_ARGS": "-o ControlMaster=auto -o ControlPersist=60s", **os.environ}
-    command = ["ansible-playbook", "-i", "inventory.ini", *map(str, arguments)]
-    if variables:
-        command += ["-e", json.dumps(variables)]
-    if subprocess.run(command, cwd=folder, env=env).returncode:
-        raise LabError("Ansible failed")
+def ssh(lab, machine, command, stdin=None, terminal=False, check=True, capture=False):
+    """Run a command on a machine. `stdin` is what it reads: bytes, an open file, or nothing."""
+    known_hosts = lab_dir(lab["name"]) / "known_hosts"
+    arguments = ["ssh", "-i", str(machine_key(lab, machine)), "-o", "IdentitiesOnly=yes",
+                 "-o", f'UserKnownHostsFile="{known_hosts}"',
+                 "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR",
+                 "-o", "ServerAliveInterval=30", *(["-t"] if terminal else []),
+                 f"vagrant@{machine['ip']}", command]
+    if isinstance(stdin, bytes):
+        source = {"input": stdin}
+    elif terminal:
+        source = {}
+    else:
+        source = {"stdin": stdin or subprocess.DEVNULL}
+    result = subprocess.run(arguments, stdout=subprocess.PIPE if capture else None, **source)
+    if check and result.returncode:
+        raise LabError(f"A command failed on {machine['name']} (exit code {result.returncode})")
+    return result
+
+
+def send_packages(lab, files, folder):
+    """Copy the cached packages to the machines that have not installed them yet."""
+    def send(machine):
+        for file in map(Path, packages_by_machine(lab, files)[machine["name"]]):
+            name = file.name.split("_")[0]
+            query = f"command -v dpkg-query >/dev/null && dpkg-query -W -f='${{db:Status-Abbrev}}' {name}"
+            state = ssh(lab, machine, f"{query} 2>/dev/null || echo missing", capture=True).stdout
+            if state.startswith(b"ii"):
+                continue
+            with file.open("rb") as content:
+                ssh(lab, machine, f"sudo mkdir -p {folder} && sudo tee {folder}/{file.name} "
+                                  ">/dev/null", stdin=content)
+
+    with ThreadPoolExecutor() as pool:
+        list(pool.map(send, lab["machines"]))
+
+
+def remove_packages(lab, files, folder):
+    for machine in lab["machines"]:
+        paths = [f"{folder}/{Path(f).name}" for f in packages_by_machine(lab, files)[machine["name"]]]
+        ssh(lab, machine, shlex.join(["sudo", "rm", "-f", *paths]))
+
+
+def pack(lab, playbooks):
+    """What the controller needs: wazuh-ansible, the playbooks of this tool, and the SSH keys."""
+    def private(entry):
+        entry.mode = 0o700 if entry.isdir() else 0o600
+        return entry
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        archive.add(playbooks, "wazuh-ansible", filter=private)
+        archive.add(REPO / "playbooks", "playbooks", filter=private)
+        for machine in lab["machines"]:
+            if machine != controller(lab):
+                archive.add(machine_key(lab, machine), f"keys/{machine['name']}", filter=private)
+    return buffer.getvalue()
+
+
+def unpack_state(content, playbooks):
+    """Keep the passwords and certificates that the playbooks left on the controller."""
+    with tarfile.open(fileobj=io.BytesIO(content)) as archive:
+        for entry in archive:
+            if entry.isfile():
+                (playbooks / entry.name).unlink(missing_ok=True)  # it can be read-only
+            archive.extract(entry, playbooks, filter="data")
+
+
+def fetch_state(lab, playbooks):
+    result = ssh(lab, controller(lab), f"cd {WORK}/wazuh-ansible 2>/dev/null || exit 0; "
+                 f"for path in {' '.join(STATE)}; do [ ! -e $path ] || echo $path; done "
+                 "| tar -cf - -T -", capture=True)
+    if result.stdout:
+        unpack_state(result.stdout, playbooks)
+
+
+def ansible(lab, *arguments):
+    command = shlex.join(["../venv/bin/ansible-playbook", "-i", "inventory.ini", *arguments])
+    result = ssh(lab, controller(lab), f"cd {WORK}/wazuh-ansible && export LC_ALL=C.UTF-8 "
+                 f"ANSIBLE_COLLECTIONS_PATH={WORK}/venv/collections && {command}",
+                 terminal=sys.stdin.isatty() and sys.stdout.isatty(), check=False)
+    if result.returncode:
+        raise LabError(f"Ansible failed (exit code {result.returncode})")
 
 
 def install_wazuh(lab, playbooks, use_cache=True):
     old = is_wazuh_4(lab["ansible_ref"])
+    # On 4.x, the archive folder of apt, which takes a package from there instead of downloading it.
+    folder = "/var/cache/apt/archives" if old else "/var/tmp/wazuh-lab"
     files = None
     if use_cache:
         step("Getting the packages")
@@ -412,14 +511,18 @@ def install_wazuh(lab, playbooks, use_cache=True):
             files, listing = cache_packages(lab, playbooks)
         except (LabError, OSError) as error:
             print(f"  Not using the cache, so the machines download the packages: {error}")
-
     if files:
-        # On 4.x, the archive folder of apt, which takes a package from there instead of downloading it.
-        folder = "/var/cache/apt/archives" if old else "/var/tmp/wazuh-lab"
-        staging = {"cached_packages": packages_by_host(lab, files), "packages_path": folder}
-        ansible(playbooks, REPO / "playbooks/packages.yml", packages_state="present", **staging)
+        print("  copying them to the machines", flush=True)
+        send_packages(lab, files, folder)
 
-    step("Installing Wazuh")
+    # An interrupted run can still be going on the controller, and hold passwords this host lacks. The
+    # brackets keep pkill from finding its own command.
+    machine = controller(lab)
+    ssh(lab, machine, "pkill -f '[w]azuh-lab/venv/bin/' || true")
+    for each in lab["machines"]:  # the installation it had started, which holds the package lock
+        ssh(lab, each, "for _ in $(seq 150); do pgrep -x 'dpkg|apt|apt-get|rpm|dnf|yum' >/dev/null "
+                       "|| break; sleep 2; done")
+    fetch_state(lab, playbooks)
     if old:
         write_credentials(playbooks / "deployment-credentials")
         # The role skips the certificates when their folder exists, also after a run that failed there.
@@ -427,19 +530,31 @@ def install_wazuh(lab, playbooks, use_cache=True):
         if not (certificates / "wazuh-certificates/node-2.pem").is_file():
             shutil.rmtree(certificates, ignore_errors=True)
         # --become, because the playbooks of the single components do not ask for root themselves.
-        ansible(playbooks, "--become", "-e", f"@{REPO / 'playbooks/wazuh-4-vars.yml'}",
-                *(f"playbooks/{name}" for name in PLAYBOOKS_4[lab["topology"]]),
-                REPO / "playbooks/wazuh-4-passwords.yml")
+        arguments = ["--become", "-e", "@../playbooks/wazuh-4-vars.yml",
+                     *(f"playbooks/{name}" for name in PLAYBOOKS_4[lab["topology"]]),
+                     "../playbooks/wazuh-4-passwords.yml"]
     elif files:
         (playbooks / URLS_FILE).write_text(local_urls(listing, files, folder))
-        ansible(playbooks, f"wazuh-{lab['topology']}.yml", source="custom")
+        arguments = [f"wazuh-{lab['topology']}.yml", "-e", "source=custom"]
     else:
         # The playbook keeps a list that is there, which can be that of a run with the cache.
         (playbooks / URLS_FILE).unlink(missing_ok=True)
-        ansible(playbooks, f"wazuh-{lab['topology']}.yml")
+        arguments = [f"wazuh-{lab['topology']}.yml"]
+    (playbooks / "inventory.ini").write_text(render_inventory(lab))
 
+    step(f"Setting up Ansible on {machine['name']}")
+    ssh(lab, machine, f"mkdir -p -m 700 {WORK} && cd {WORK} && rm -rf wazuh-ansible playbooks keys "
+                      "&& tar -xf -", stdin=pack(lab, playbooks))
+    ssh(lab, machine, f"bash {WORK}/playbooks/setup.sh {WORK}")
+
+    step("Installing Wazuh")
+    try:
+        ansible(lab, *arguments)
+    finally:
+        fetch_state(lab, playbooks)
+    ssh(lab, machine, f"rm -rf {WORK}")
     if files:
-        ansible(playbooks, REPO / "playbooks/packages.yml", packages_state="absent", **staging)
+        remove_packages(lab, files, folder)
 
 
 def machine_states(lab):
@@ -562,12 +677,7 @@ def doctor_checks():
     plugins = runs("vagrant", "plugin", "list")
     yield ("vagrant-libvirt", ok(plugins) and "vagrant-libvirt" in plugins.stdout,
            "install libvirt-dev and ruby-dev, then: vagrant plugin install vagrant-libvirt")
-    yield ("Ansible", ok(runs("ansible-playbook", "--version")), "install ansible")
-    yield ("community.general",
-           ok(runs("ansible-doc", "-t", "lookup", "community.general.random_string")),
-           "ansible-galaxy collection install community.general")
-    for tool in ("git", "openssl", "ssh"):
-        yield (tool, shutil.which(tool) is not None, f"install {tool}")
+    yield ("ssh", shutil.which("ssh") is not None, "install an OpenSSH client")
 
 
 def require_host():
@@ -598,6 +708,10 @@ def cmd_up(args):
                 or args.memory:
             raise LabError(f"The lab '{args.name}' already exists, so its settings cannot change. "
                            "Run 'up' without options to resume it, or destroy it first")
+        if lab.get("deployed") and not args.redeploy:
+            print(f"'{args.name}' is already deployed. Starting it, without running the playbooks: "
+                  "they could undo changes made to it (use --redeploy to run them)")
+            return cmd_start(args)
     else:
         ref = args.ref or (resolve_version(args.wazuh) if args.wazuh else DEFAULT_REF)
         lab = build_lab(args.name, args.topology or "aio",
@@ -606,7 +720,7 @@ def cmd_up(args):
         check_memory(lab, args.force, states={})  # before anything of the lab exists
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         shutil.copy(REPO / "templates/Vagrantfile", base / "Vagrantfile")
-        (base / "lab.json").write_text(json.dumps(lab, indent=2) + "\n")
+        save_lab(lab)
 
     playbooks = base / "wazuh-ansible"
     if not playbooks.is_dir():
@@ -618,12 +732,13 @@ def cmd_up(args):
     step(f"Starting {len(lab['machines'])} machine(s)")
     vagrant(lab, "up")
 
-    (playbooks / "inventory.ini").write_text(render_inventory(lab))
     try:
         install_wazuh(lab, playbooks, use_cache=not args.no_cache)
     except LabError as error:
         raise LabError(f"{error}. The machines are still there: run 'wazuh-lab up {lab['name']}' "
                        "to try again")
+    lab["deployed"] = True
+    save_lab(lab)
 
     step("Checking Wazuh")
     code = print_verification(lab, wait=120)
@@ -651,13 +766,22 @@ def print_access(lab):
         print(f"SSH:        wazuh-lab ssh {lab['name']} {machine['name']}")
 
 
+def describe_state(lab, running):
+    up = sum(f"wazuh-lab-{lab['name']}-{m['name']}" in running for m in lab["machines"])
+    if up:
+        return "running" if up == len(lab["machines"]) else "partly running"
+    return "stopped" if lab.get("deployed") else "not deployed"
+
+
 def cmd_list(_args):
     labs = all_labs()
+    running = output(["virsh", "-c", "qemu:///system", "list", "--name"]).split() if labs else []
     if not labs:
         print("No labs. Create one with: wazuh-lab up NAME --topology aio")
     for lab in labs:
         memory = sum(m["memory_mb"] for m in lab["machines"])
-        print(f"{lab['name']:<20} {lab['topology']:<12} {lab['ansible_ref']:<10} "
+        print(f"{lab['name']:<20} {describe_state(lab, running):<15} "
+              f"{lab['topology']:<12} {lab['ansible_ref']:<10} "
               f"{lab['subnet']:<16} {memory} MB")
 
 
@@ -697,7 +821,10 @@ def cmd_ssh(args):
 
 
 def cmd_stop(args):
-    vagrant(load_lab(args.name), "halt")
+    lab = load_lab(args.name)
+    vagrant(lab, "halt")
+    print(f"Stopped '{lab['name']}'. Its disks are kept: 'wazuh-lab start {lab['name']}' brings it "
+          "back as it was")
 
 
 def cmd_start(args):
@@ -756,6 +883,8 @@ def build_parser():
                          help="Wazuh version: 4 or 4.14 for the latest release of that series, or an "
                               f"exact one (default: {DEFAULT_REF.removeprefix('v')})")
     version.add_argument("--ref", help="wazuh-ansible tag or branch, instead of a version")
+    up.add_argument("--redeploy", action="store_true",
+                    help="run the playbooks again on a deployed lab. This can undo your changes")
     up.add_argument("--no-cache", action="store_true",
                     help="let the machines download the packages, without the local cache")
     up.add_argument("--force", action="store_true", help="skip the memory check")
@@ -765,8 +894,8 @@ def build_parser():
     command("status", cmd_status, "Show the machines of a lab, and check Wazuh")
     command("credentials", cmd_credentials, "Print the passwords of a lab")
     command("ssh", cmd_ssh, "Open a shell on a machine").add_argument("machine", nargs="?")
-    command("stop", cmd_stop, "Shut the machines down, keeping their disks")
-    command("start", cmd_start, "Start a stopped lab").add_argument(
+    command("stop", cmd_stop, "Shut the machines down, keeping everything in them")
+    command("start", cmd_start, "Start a stopped lab as it was").add_argument(
         "--force", action="store_true", help="skip the memory check")
     command("destroy", cmd_destroy, "Delete a lab and its disks").add_argument(
         "-y", "--yes", action="store_true", help="do not ask")

@@ -6,6 +6,8 @@ lab = JSON.parse(File.read(File.join(__dir__, "lab.json")))
 
 Vagrant.configure("2") do |config|
   config.vm.box = lab["box"]
+  # The indexer can need more than the default 60 seconds to close its data. After this, power is cut.
+  config.vm.graceful_halt_timeout = 300
   config.vm.synced_folder ".", "/vagrant", disabled: true
 
   lab["machines"].each do |machine|

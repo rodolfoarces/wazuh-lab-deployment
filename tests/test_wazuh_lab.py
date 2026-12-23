@@ -1,7 +1,9 @@
 import hashlib
 import importlib.util
+import io
 import ipaddress
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -90,13 +92,50 @@ class LabTest(unittest.TestCase):
         with self.assertRaises(wl.LabError):
             wl.packages_from_index(index, "amd64", [("wazuh-manager", "4.14.12")])
 
-    def test_each_host_gets_its_own_packages(self):
+    def test_each_machine_gets_its_own_packages(self):
         files = {"indexer": ["i"], "manager": ["m", "f"], "dashboard": ["d"]}
-        self.assertEqual(wl.packages_by_host(lab("aio"), files), {"wazuh": ["i", "m", "f", "d"]})
-        self.assertEqual(wl.packages_by_host(lab("distributed"), files),
-                         {"manager": ["m", "f"], "indexer": ["i"], "dashboard": ["d"]})
-        self.assertEqual(wl.packages_by_host(lab("distributed", ref="v4.14.12"), files),
-                         {"manager": ["m", "f"], "wi1": ["i", "d"]})
+        for ref in ("v5.0.0", "v4.14.12"):
+            self.assertEqual(wl.packages_by_machine(lab("aio", ref=ref), files),
+                             {"wazuh": ["i", "m", "f", "d"]})
+            self.assertEqual(wl.packages_by_machine(lab("distributed", ref=ref), files),
+                             {"manager": ["m", "f"], "indexer-dashboard": ["i", "d"]})
+
+    def test_ansible_runs_on_the_manager(self):
+        for ref in ("v5.0.0", "v4.14.12"):
+            demo = lab("distributed", ref=ref)
+            self.assertEqual(wl.controller(demo)["name"], "manager")
+            lines = wl.render_inventory(demo).splitlines()
+            for line in lines:
+                if line.startswith("manager "):
+                    self.assertIn("ansible_connection=local", line)
+                elif "ansible_host=" in line:
+                    self.assertIn("/keys/indexer-dashboard", line)
+
+    def test_pack_and_unpack(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)):
+            demo = lab("distributed")
+            key = wl.machine_key(demo, demo["machines"][1])
+            key.parent.mkdir(parents=True)
+            key.write_text("key")
+            playbooks = Path(folder) / "wazuh-ansible"
+            secret = playbooks / "deployment-credentials/PASSWORD"
+            secret.parent.mkdir(parents=True)
+            secret.write_text("old")
+            with tarfile.open(fileobj=io.BytesIO(wl.pack(demo, playbooks))) as archive:
+                modes = {e.name: e.mode for e in archive if e.isfile()}
+            self.assertEqual(modes["keys/indexer-dashboard"], 0o600)
+            self.assertEqual(modes["wazuh-ansible/deployment-credentials/PASSWORD"], 0o600)
+            self.assertIn("playbooks/setup.sh", modes)
+
+            secret.chmod(0o400)  # the playbooks leave read-only files, which are replaced all the same
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w") as archive:
+                entry = tarfile.TarInfo("deployment-credentials/PASSWORD")
+                entry.size, entry.mode = 3, 0o600
+                archive.addfile(entry, io.BytesIO(b"new"))
+            wl.unpack_state(buffer.getvalue(), playbooks)
+            self.assertEqual(secret.read_text(), "new")
+            self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
 
     def test_local_urls_only_replace_the_cached_packages(self):
         listing = 'a_deb: "https://x/pool/a_5.0.0_amd64.deb"\na_rpm: "https://x/yum/a-5.0.0.rpm"\n'
@@ -156,13 +195,39 @@ class LabTest(unittest.TestCase):
 
     def test_no_cache_drops_the_urls_of_a_cached_run(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "ansible") as ansible, \
+                mock.patch.object(wl, "ssh"), mock.patch.object(wl, "fetch_state"), \
                 mock.patch("builtins.print"):
             urls = Path(folder) / wl.URLS_FILE
             urls.parent.mkdir(parents=True)
             urls.write_text('x: "file:///var/tmp/wazuh-lab/x.deb"')
-            wl.install_wazuh(lab("aio"), Path(folder), use_cache=False)
+            demo = lab("aio")
+            wl.install_wazuh(demo, Path(folder), use_cache=False)
             self.assertFalse(urls.exists())
-            ansible.assert_called_once_with(Path(folder), "wazuh-aio.yml")
+            ansible.assert_called_once_with(demo, "wazuh-aio.yml")
+
+    def test_up_never_redeploys_by_itself(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "require_host"), mock.patch("builtins.print"), \
+                mock.patch.object(wl, "check_memory"), mock.patch.object(wl, "machine_states"), \
+                mock.patch.object(wl, "vagrant"), mock.patch.object(wl, "print_access"), \
+                mock.patch.object(wl, "print_verification", return_value=0), \
+                mock.patch.object(wl, "install_wazuh") as install:
+            (Path(folder) / "demo/wazuh-ansible").mkdir(parents=True)
+            wl.save_lab(lab("aio"))
+            wl.main(["up", "demo"])
+            self.assertEqual(install.call_count, 1)
+            wl.main(["up", "demo"])
+            self.assertEqual(install.call_count, 1)
+            wl.main(["up", "demo", "--redeploy"])
+            self.assertEqual(install.call_count, 2)
+
+    def test_describe_state(self):
+        demo = lab("distributed")
+        names = ["wazuh-lab-demo-manager", "wazuh-lab-demo-indexer-dashboard"]
+        self.assertEqual(wl.describe_state(demo, []), "not deployed")
+        demo["deployed"] = True
+        self.assertEqual([wl.describe_state(demo, names[:n]) for n in range(3)],
+                         ["stopped", "partly running", "running"])
 
     def test_unclaimed_memory(self):
         stats = ("Domain: 'a'\n  balloon.current=8388608\n  balloon.maximum=8388608\n"
