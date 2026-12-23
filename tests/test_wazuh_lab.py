@@ -1,7 +1,10 @@
+import hashlib
 import importlib.util
 import ipaddress
 import sys
+import tempfile
 import unittest
+from unittest import mock
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -14,8 +17,8 @@ spec.loader.exec_module(wl)
 NET = ipaddress.ip_network("10.77.1.0/24")
 
 
-def lab(topology, memory=()):
-    return wl.build_lab("demo", topology, NET, "box", "v5.0.0", memory)
+def lab(topology, memory=(), ref="v5.0.0"):
+    return wl.build_lab("demo", topology, NET, "box", ref, memory)
 
 
 class LabTest(unittest.TestCase):
@@ -34,6 +37,92 @@ class LabTest(unittest.TestCase):
         self.assertIn("[managers]\nmanager ansible_host=10.77.1.10", text)
         self.assertIn("[indexers]\nindexer ansible_host=10.77.1.11", text)
         self.assertIn("[dashboards]\ndashboard ansible_host=10.77.1.11", text)
+
+    def test_wazuh_4_inventory(self):
+        self.assertIn("[aio]\nwazuh ansible_host=10.77.1.10",
+                      wl.render_inventory(lab("aio", ref="v4.14.12")))
+        demo = lab("distributed", ref="v4.14.12")
+        text = wl.render_inventory(demo)
+        self.assertIn("[managers]\nmanager ansible_host=10.77.1.10", text)
+        self.assertIn("[wi_cluster]\nwi1 ansible_host=10.77.1.11", text)
+        self.assertEqual(wl.component_ip(demo, "manager"), "10.77.1.10")
+        self.assertEqual(wl.component_ip(demo, "indexer"), "10.77.1.11")
+        self.assertEqual(wl.component_ip(demo, "dashboard"), "10.77.1.11")
+
+    def test_latest_tag(self):
+        tags = ["v4.9.2", "v4.14.9", "v4.14.12", "v4.14.13-rc1", "v5.0.0", "v5.1.0-beta1"]
+        self.assertEqual(wl.latest_tag("4", tags), "v4.14.12")
+        self.assertEqual(wl.latest_tag("4.9", tags), "v4.9.2")
+        self.assertEqual(wl.latest_tag("5", tags), "v5.0.0")
+        with self.assertRaises(wl.LabError):
+            wl.latest_tag("4.1", tags)
+
+    def test_versions(self):
+        for text, version in (("4", "4"), ("4.x", "4"), ("4.14.x", "4.14"), ("4.14.12",) * 2):
+            self.assertEqual(wl.wazuh_version(text), version)
+        for bad in ("3", "4.", "v4", "4.14.12.1", "latest", ""):
+            with self.assertRaises(wl.argparse.ArgumentTypeError):
+                wl.wazuh_version(bad)
+
+    def test_credentials_are_private_and_kept(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder) / "credentials"
+            wl.write_credentials(directory)
+            first = {p.name: p.read_text() for p in directory.iterdir()}
+            wl.write_credentials(directory)
+            self.assertEqual({p.name: p.read_text() for p in directory.iterdir()}, first)
+            self.assertEqual(set(first), set(wl.CREDENTIALS_4))
+            self.assertEqual({p.stat().st_mode & 0o777 for p in directory.iterdir()}, {0o600})
+            for password in first.values():
+                self.assertRegex(password.strip(), r"^[A-Za-z0-9]{12}\.[A-Za-z0-9]{12}$")
+
+    def test_index_gives_the_newest_revision(self):
+        def stanza(name, version, filename):
+            return (f"Package: {name}\nArchitecture: amd64\nVersion: {version}\n"
+                    f"Filename: pool/{filename}\nSize: 5\nSHA256: abc")
+        index = "\n\n".join([stanza("filebeat", "7.10.2-1", "one.deb"),
+                             stanza("filebeat", "7.10.2-2", "two.deb"),
+                             stanza("filebeat", "7.10.2", "oss.deb"),
+                             stanza("filebeat", "7.10.20-9", "other.deb")])
+        [package] = wl.packages_from_index(index, "amd64", [("filebeat", "7.10.2")])
+        self.assertEqual(package["file"], "filebeat_7.10.2-2_amd64.deb")
+        self.assertTrue(package["url"].endswith("/4.x/apt/pool/two.deb"))
+        with self.assertRaises(wl.LabError):
+            wl.packages_from_index(index, "amd64", [("wazuh-manager", "4.14.12")])
+
+    def test_each_host_gets_its_own_packages(self):
+        files = {"indexer": ["i"], "manager": ["m", "f"], "dashboard": ["d"]}
+        self.assertEqual(wl.packages_by_host(lab("aio"), files), {"wazuh": ["i", "m", "f", "d"]})
+        self.assertEqual(wl.packages_by_host(lab("distributed"), files),
+                         {"manager": ["m", "f"], "indexer": ["i"], "dashboard": ["d"]})
+        self.assertEqual(wl.packages_by_host(lab("distributed", ref="v4.14.12"), files),
+                         {"manager": ["m", "f"], "wi1": ["i", "d"]})
+
+    def test_local_urls_only_replace_the_cached_packages(self):
+        listing = 'a_deb: "https://x/pool/a_5.0.0_amd64.deb"\na_rpm: "https://x/yum/a-5.0.0.rpm"\n'
+        self.assertEqual(wl.local_urls(listing, {"manager": ["/c/a_5.0.0_amd64.deb"]}, "/var/tmp/w"),
+                         'a_deb: "file:///var/tmp/w/a_5.0.0_amd64.deb"\n'
+                         'a_rpm: "https://x/yum/a-5.0.0.rpm"\n')
+
+    def test_cache_downloads_once_and_replaces_damaged_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.deb"
+            source.write_bytes(b"package")
+            package = {"file": "p.deb", "url": source.as_uri(), "size": 7,
+                       "sha256": hashlib.sha256(b"package").hexdigest()}
+            cache = Path(folder) / "cache"
+            with mock.patch.object(wl, "CACHE", cache), mock.patch("builtins.print"):
+                wl.cache_package(package)
+                with mock.patch.object(wl, "fetch", side_effect=AssertionError("downloaded")):
+                    wl.cache_package(package)
+                (cache / "p.deb").write_bytes(b"damaged")
+                wl.cache_package(package)
+                self.assertEqual((cache / "p.deb").read_bytes(), b"package")
+                source.write_bytes(b"changed")
+                (cache / "p.deb").unlink()
+                with self.assertRaises(wl.LabError):
+                    wl.cache_package(package)
+                self.assertEqual(list(cache.iterdir()), [])
 
     def test_memory_overrides_leave_the_topology_alone(self):
         demo = lab("distributed", [("", 3072), ("manager", 2048)])
@@ -54,6 +143,33 @@ class LabTest(unittest.TestCase):
         for bad in ("", "Lab", "-a", "a-", "../x", "a" * 31):
             with self.assertRaises(wl.argparse.ArgumentTypeError):
                 wl.valid_name(bad)
+
+    def test_a_refused_lab_leaves_nothing_behind(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "require_host"), \
+                mock.patch.object(wl, "host_networks", return_value=[]), \
+                mock.patch.object(wl, "free_memory_mb", return_value=2000), \
+                mock.patch("sys.stderr"):
+            self.assertEqual(wl.main(["up", "demo"]), 1)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_no_cache_drops_the_urls_of_a_cached_run(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "ansible") as ansible, \
+                mock.patch("builtins.print"):
+            urls = Path(folder) / wl.URLS_FILE
+            urls.parent.mkdir(parents=True)
+            urls.write_text('x: "file:///var/tmp/wazuh-lab/x.deb"')
+            wl.install_wazuh(lab("aio"), Path(folder), use_cache=False)
+            self.assertFalse(urls.exists())
+            ansible.assert_called_once_with(Path(folder), "wazuh-aio.yml")
+
+    def test_unclaimed_memory(self):
+        stats = ("Domain: 'a'\n  balloon.current=8388608\n  balloon.maximum=8388608\n"
+                 "  balloon.rss=2097152\n\nDomain: 'b'\n  balloon.current=1048576\n"
+                 "  balloon.rss=1148576\n\nDomain: 'c'\n  balloon.current=1048576\n")
+        self.assertEqual(wl.unclaimed_memory_mb(stats), 6144)
+        self.assertEqual(wl.unclaimed_memory_mb(""), 0)
 
     def test_parse_states(self):
         text = "1,manager,provider-name,libvirt\n1,manager,state,shutoff\n1,,ui,info,x"

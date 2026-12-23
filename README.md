@@ -1,7 +1,9 @@
 # wazuh-lab-deployment
 
-`wazuh-lab` deploys Wazuh 5.x lab environments on local virtual machines. Vagrant creates the machines on
-KVM/libvirt, and the [wazuh-ansible](https://github.com/wazuh/wazuh-ansible) playbooks install Wazuh on them.
+`wazuh-lab` deploys Wazuh 5.x and 4.x lab environments on local virtual machines. Vagrant creates the machines on
+KVM/libvirt, and [wazuh-ansible](https://github.com/wazuh/wazuh-ansible) installs Wazuh on them.
+
+The default topology is `aio`. Use `distributed` when a lab needs the manager on its own machine.
 
 | Topology | Machines | Default size |
 |---|---|---|
@@ -18,7 +20,8 @@ A Linux host with KVM, and:
 - libvirt, with your user in the `kvm` and `libvirt` groups
 - [Vagrant](https://developer.hashicorp.com/vagrant/install) with the `vagrant-libvirt` plugin
 - Ansible with the `community.general` collection (the `ansible` package has both)
-- Python 3.10 or later, Git, OpenSSL and an SSH client
+- Python 3.11 or later, Git, OpenSSL and an SSH client
+- Internet access
 
 On Ubuntu, once Vagrant is installed from HashiCorp's repository:
 
@@ -35,11 +38,48 @@ vagrant plugin install vagrant-libvirt
 ## Use
 
 ```bash
-./wazuh-lab up demo --topology distributed
+./wazuh-lab up demo
 ```
 
-This creates the lab `demo`, installs Wazuh, and checks that every component answers. If it stops partway,
-run `./wazuh-lab up demo` to resume it.
+This creates the all-in-one lab `demo`, installs Wazuh, and checks that every component answers. If it stops partway,
+run the same command to resume it. For two machines:
+
+```bash
+./wazuh-lab up demo2 --topology distributed
+```
+
+### Wazuh version
+
+Labs run Wazuh 5.0.0 unless you choose another version with `--wazuh`:
+
+```bash
+./wazuh-lab up demo4 --wazuh 4
+```
+
+| Value | Version |
+|---|---|
+| `4` | The latest 4.x release |
+| `4.14` | The latest 4.14 release |
+| `4.14.12` | Exactly that one |
+
+The same works for 5.x. A lab keeps the version it was created with. 4.x labs were tested with 4.14.12; much
+older releases may not work with a current Ansible.
+
+### Package cache
+
+The first lab of each version downloads the Wazuh packages (1 to 2 GB) for this host's architecture to
+`~/.local/share/wazuh-lab/cache/`. Later labs copy them from there. Every machine still verifies the packages
+before it installs them. The cache saves the download, not much time when the connection is fast: installing the
+packages takes longer than downloading them.
+
+- `./wazuh-lab up demo --no-cache` lets the machines download the packages themselves, without reading or
+  filling the cache.
+- `./wazuh-lab cache` lists the cached packages, and `./wazuh-lab cache --clear` deletes them.
+
+The cache only holds `.deb` packages, for boxes based on Debian or Ubuntu. Other downloads, such as the
+playbooks and the Ubuntu packages, still need Internet access.
+
+### Commands
 
 | Command | What it does |
 |---|---|
@@ -47,6 +87,7 @@ run `./wazuh-lab up demo` to resume it.
 | `status NAME` | Shows the machines, and checks the indexer, the manager API and the dashboard |
 | `credentials NAME` | Prints the passwords |
 | `ssh NAME [MACHINE]` | Opens a shell on a machine (default: the first one) |
+| `cache` | Lists the cached packages, or deletes them with `--clear` |
 | `stop NAME` / `start NAME` | Shuts the machines down, or starts them again |
 | `destroy NAME` | Deletes the machines, their disks and the passwords |
 
@@ -54,7 +95,7 @@ Options of `up` for a new lab:
 
 - `--memory 6144` sets the memory of every machine, and `--memory manager=2048` that of one.
 - `--subnet 10.80.0.0/24` replaces the subnet chosen for the lab, a free `10.77.x.0/24`.
-- `--ref v5.0.0` selects the wazuh-ansible tag or branch, which sets the Wazuh version. Only 5.x works.
+- `--ref BRANCH` uses a wazuh-ansible branch or tag instead of a released version.
 - `--box NAME` selects another Vagrant box. It needs a libvirt version.
 
 `up` and `start` refuse to run when the host does not have enough free memory. `--force` skips that check.
@@ -68,8 +109,21 @@ Each lab has a folder in `~/.local/share/wazuh-lab/labs/` (set `WAZUH_LAB_HOME` 
 `Vagrantfile`, its own copy of wazuh-ansible, and its passwords and CA. Do not delete that folder by hand:
 use `destroy`, which also removes the machines.
 
-The copy of wazuh-ansible comes from a clone next to this repository when it has the requested tag, and
-from GitHub otherwise. Set `WAZUH_ANSIBLE_REPO` to a path or URL to use another one.
+`up` downloads wazuh-ansible from GitHub, at the tag of the lab's Wazuh version.
+
+Labs run the playbooks of wazuh-ansible as they are:
+
+| | `aio` | `distributed` |
+|---|---|---|
+| 5.x | `wazuh-aio.yml` | `wazuh-distributed.yml` |
+| 4.x | `wazuh-single.yml` | `wazuh-indexer.yml`, `wazuh-manager-oss.yml` and `wazuh-dashboard.yml` |
+
+The 5.x playbooks generate their own passwords. The 4.x ones use well-known defaults, so for 4.x this tool:
+
+- gives them the addresses and random indexer and dashboard passwords as variables
+  ([playbooks/wazuh-4-vars.yml](playbooks/wazuh-4-vars.yml));
+- then changes the passwords of the Wazuh server API, which they have no variable for
+  ([playbooks/wazuh-4-passwords.yml](playbooks/wazuh-4-passwords.yml)).
 
 ## Tests
 

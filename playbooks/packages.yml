@@ -1,0 +1,44 @@
+---
+# Puts the cached packages of each host where the roles look for them (packages_state=present), and removes
+# them once Wazuh is installed (packages_state=absent). wazuh-lab sets cached_packages, the files of each
+# inventory host, and packages_path. The packages are still verified on the host: by apt, against the signed
+# index of the repository (4.x), or by the roles, against the Wazuh GPG key (5.x).
+
+- name: Cached packages
+  hosts: all
+  become: true
+  tasks:
+    - name: Packages | Create the folder
+      ansible.builtin.file:
+        path: "{{ packages_path }}"
+        state: directory
+        mode: "0755"
+      when: packages_state == 'present'
+
+    - name: Packages | List the installed ones
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, "-f=${db:Status-Abbrev}", "{{ item | basename | split('_') | first }}"]
+      loop: "{{ cached_packages[inventory_hostname] | default([]) }}"
+      loop_control: &label
+        label: "{{ item | basename }}"
+      register: installed
+      changed_when: false
+      failed_when: false
+      when: packages_state == 'present'
+
+    - name: Packages | Copy the ones to install
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ packages_path }}/{{ item | basename }}"
+        mode: "0644"
+      loop: >-
+        {{ installed.results | rejectattr('stdout', 'match', 'ii') | map(attribute='item') | list
+           if packages_state == 'present' else [] }}
+      loop_control: *label
+
+    - name: Packages | Remove them
+      ansible.builtin.file:
+        path: "{{ packages_path }}/{{ item | basename }}"
+        state: absent
+      loop: "{{ cached_packages[inventory_hostname] | default([]) if packages_state == 'absent' else [] }}"
+      loop_control: *label
