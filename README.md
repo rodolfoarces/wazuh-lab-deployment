@@ -53,7 +53,7 @@ Run `.\wazuh-lab.cmd` where this document says `./wazuh-lab`:
 
 VirtualBox is slower when Hyper-V is active, which WSL 2, Docker Desktop and some security features of Windows turn on.
 
-Windows support is new: its unit tests run on Windows, but no lab has been deployed from a Windows host yet.
+Windows support is new: its unit tests passed on Windows, but no lab has been deployed from a Windows host yet.
 
 ## Use
 
@@ -177,5 +177,3 @@ The 5.x playbooks generate their own passwords. The 4.x ones use well-known defa
 ```bash
 python3 -m unittest discover tests
 ```
-
-GitHub runs them on Linux and Windows for every push.
