@@ -1,8 +1,8 @@
 # wazuh-lab-deployment
 
-`wazuh-lab` deploys Wazuh 5.x and 4.x lab environments on local virtual machines. Vagrant creates the machines on
-KVM/libvirt, and [wazuh-ansible](https://github.com/wazuh/wazuh-ansible) installs Wazuh on them. Ansible runs inside
-the lab, so this host does not need it.
+`wazuh-lab` deploys Wazuh 5.x and 4.x lab environments on local virtual machines. Vagrant creates the machines, on
+KVM/libvirt or VirtualBox, and [wazuh-ansible](https://github.com/wazuh/wazuh-ansible) installs Wazuh on them.
+Ansible runs inside the lab, so this host does not need it.
 
 The default topology is `aio`. Use `distributed` when a lab needs the manager on its own machine.
 
@@ -16,12 +16,13 @@ The machines run Ubuntu 24.04.
 
 ## Requirements
 
-A Linux host with KVM, and:
+`wazuh-lab doctor` checks what is needed, and says how to fix what is missing. Every host needs Internet access.
 
-- libvirt, with your user in the `kvm` and `libvirt` groups
+### Linux
+
+- KVM and libvirt, with your user in the `kvm` and `libvirt` groups
 - [Vagrant](https://developer.hashicorp.com/vagrant/install) with the `vagrant-libvirt` plugin
 - Python 3.12 or later, and an SSH client
-- Internet access
 
 On Ubuntu, once Vagrant is installed from HashiCorp's repository:
 
@@ -33,7 +34,26 @@ sudo apt install libvirt-daemon-system libvirt-dev ruby-dev build-essential
 vagrant plugin install vagrant-libvirt
 ```
 
-`./wazuh-lab doctor` checks all of this, and says how to fix what is missing.
+[VirtualBox](https://www.virtualbox.org/wiki/Linux_Downloads) can replace KVM, libvirt and the plugin. Labs use it
+when libvirt is not installed, or with `up NAME --provider virtualbox`. It cannot run machines while KVM is
+running others.
+
+### Windows
+
+- [VirtualBox](https://www.virtualbox.org/wiki/Downloads)
+- [Vagrant](https://developer.hashicorp.com/vagrant/install)
+- [Python](https://www.python.org/downloads/windows/) 3.12 or later, with the `py` command
+- The OpenSSH client, an optional feature that Windows 10 and 11 normally have installed
+
+Run `.\wazuh-lab.cmd` where this document says `./wazuh-lab`:
+
+```powershell
+.\wazuh-lab.cmd up demo
+```
+
+VirtualBox is slower when Hyper-V is active, which WSL 2, Docker Desktop and some security features of Windows turn on.
+
+Windows support is new: its unit tests run on Windows, but no lab has been deployed from a Windows host yet.
 
 ## Use
 
@@ -68,7 +88,7 @@ older releases may not work with a current Ansible.
 ### Package cache
 
 The first lab of each version downloads the Wazuh packages (1 to 2 GB) for this host's architecture to
-`~/.local/share/wazuh-lab/cache/`. Later labs copy them from there. Every machine still verifies the packages
+the `cache` folder (see [Where things are](#where-things-are)). Later labs copy them from there. Every machine still verifies the packages
 before it installs them. The cache saves the download, not much time when the connection is fast: installing the
 packages takes longer than downloading them.
 
@@ -111,9 +131,11 @@ undo changes made to the Wazuh configuration.
 Options of `up` for a new lab:
 
 - `--memory 6144` sets the memory of every machine, and `--memory manager=2048` that of one.
-- `--subnet 10.80.0.0/24` replaces the subnet chosen for the lab, a free `10.77.x.0/24`.
+- `--subnet 10.80.0.0/24` replaces the subnet chosen for the lab: a free `10.77.x.0/24`, or on VirtualBox
+  one from `192.168.56.0/24` to `192.168.63.0/24`. VirtualBox on Linux allows no others by default.
+- `--provider virtualbox` or `--provider libvirt` selects what runs the machines.
 - `--ref BRANCH` uses a wazuh-ansible branch or tag instead of a released version.
-- `--box NAME` selects another Vagrant box. It needs a libvirt version.
+- `--box NAME` selects another Vagrant box. It needs a version for the provider.
 
 `up` and `start` refuse to run when the host does not have enough free memory. `--force` skips that check.
 
@@ -122,9 +144,10 @@ lab's own CA signs it.
 
 ## Where things are
 
-Each lab has a folder in `~/.local/share/wazuh-lab/labs/` (set `WAZUH_LAB_HOME` to move it), with its
-`Vagrantfile`, its own copy of wazuh-ansible, and its passwords and CA. Do not delete that folder by hand:
-use `destroy`, which also removes the machines.
+Everything is in `~/.local/share/wazuh-lab/`, or `%LOCALAPPDATA%\wazuh-lab\` on Windows. Set `WAZUH_LAB_HOME` to move
+it. The package cache is in `cache`, and each lab has a folder in `labs`, with its `Vagrantfile`, its own copy of
+wazuh-ansible, and its passwords and CA. Do not delete that folder by hand: use `destroy`, which also removes the
+machines.
 
 ## How a deployment works
 
@@ -154,3 +177,5 @@ The 5.x playbooks generate their own passwords. The 4.x ones use well-known defa
 ```bash
 python3 -m unittest discover tests
 ```
+
+GitHub runs them on Linux and Windows for every push.

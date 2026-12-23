@@ -74,7 +74,8 @@ class LabTest(unittest.TestCase):
             wl.write_credentials(directory)
             self.assertEqual({p.name: p.read_text() for p in directory.iterdir()}, first)
             self.assertEqual(set(first), set(wl.CREDENTIALS_4))
-            self.assertEqual({p.stat().st_mode & 0o777 for p in directory.iterdir()}, {0o600})
+            if not wl.WINDOWS:  # it has no such modes; the user's folder is private
+                self.assertEqual({p.stat().st_mode & 0o777 for p in directory.iterdir()}, {0o600})
             for password in first.values():
                 self.assertRegex(password.strip(), r"^[A-Za-z0-9]{12}\.[A-Za-z0-9]{12}$")
 
@@ -135,7 +136,8 @@ class LabTest(unittest.TestCase):
                 archive.addfile(entry, io.BytesIO(b"new"))
             wl.unpack_state(buffer.getvalue(), playbooks)
             self.assertEqual(secret.read_text(), "new")
-            self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+            if not wl.WINDOWS:  # it has no such modes; the user's folder is private
+                self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
 
     def test_local_urls_only_replace_the_cached_packages(self):
         listing = 'a_deb: "https://x/pool/a_5.0.0_amd64.deb"\na_rpm: "https://x/yum/a-5.0.0.rpm"\n'
@@ -235,6 +237,73 @@ class LabTest(unittest.TestCase):
                  "  balloon.rss=1148576\n\nDomain: 'c'\n  balloon.current=1048576\n")
         self.assertEqual(wl.unclaimed_memory_mb(stats), 6144)
         self.assertEqual(wl.unclaimed_memory_mb(""), 0)
+
+    def test_windows_routes(self):
+        routes = wl.parse_windows_routes("""IPv4-Routentabelle
+===========================================================================
+Aktive Routen:
+     Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik
+          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.20     25
+        127.0.0.0        255.0.0.0   Auf Verbindung         127.0.0.1    331
+      192.168.1.0    255.255.255.0   Auf Verbindung      192.168.1.20    281
+     192.168.57.1  255.255.255.255   Auf Verbindung      192.168.57.1    281
+""")
+        self.assertEqual([str(r) for r in routes],
+                         ["127.0.0.0/8", "192.168.1.0/24", "192.168.57.1/32"])
+        self.assertEqual(str(wl.pick_subnet(None, [], routes, "virtualbox")), "192.168.58.0/24")
+
+    def test_virtualbox_networks_are_used_again(self):
+        interfaces = """Name:            vboxnet0
+GUID:            786f6276-656e-4074-8000-0a0027000000
+DHCP:            Disabled
+IPAddress:       192.168.57.1
+NetworkMask:     255.255.255.0
+IPV6Address:     fe80::800:27ff:fe00:0
+"""
+        routes = '[{"dst": "192.168.57.0/24"}, {"dst": "10.0.0.0/8"}]'
+        with mock.patch.object(wl, "WINDOWS", False), \
+                mock.patch.object(wl, "output", side_effect=[routes, interfaces]):
+            self.assertEqual(wl.host_networks("virtualbox"), [ipaddress.ip_network("10.0.0.0/8")])
+
+    def test_virtualbox_memory_counts_what_machines_were_given(self):
+        machines = "Name: a\nMemory size:                 4096MB\nName: b\nMemory size 1024MB\n"
+        with mock.patch.object(wl, "output", return_value=machines), \
+                mock.patch.object(wl, "host_memory_mb", return_value=(16000, 15000)):
+            self.assertEqual(wl.free_memory_mb("virtualbox"), 16000 - 4096 - 1024)
+
+    def test_running_virtualbox_machines(self):
+        listing = '"wazuh-lab-demo-wazuh" {0b3c}\n"My other VM" {11aa}\n'
+        with mock.patch.object(wl, "output", return_value=listing):
+            self.assertEqual(wl.running_machines("virtualbox"),
+                             ["wazuh-lab-demo-wazuh", "My other VM"])
+
+    def test_host_memory(self):  # reads that of the host that runs the tests
+        total, available = wl.host_memory_mb()
+        self.assertGreater(available, 0)
+        self.assertGreater(total, available)
+
+    def test_host_networks(self):  # the same
+        self.assertTrue(wl.host_networks("libvirt"))
+
+    def test_architectures(self):
+        for name, arch in (("x86_64", "amd64"), ("AMD64", "amd64"), ("ARM64", "arm64")):
+            with mock.patch.object(wl.platform, "machine", return_value=name):
+                self.assertEqual(wl.package_architecture(), arch)
+
+    def test_files_for_the_machines_have_unix_line_ends(self):
+        with tempfile.TemporaryDirectory() as folder:
+            wl.write_text(Path(folder) / "a", "1\n2\n")
+            self.assertEqual((Path(folder) / "a").read_bytes(), b"1\n2\n")
+        for file in [*(wl.REPO / "playbooks").iterdir(), wl.REPO / "wazuh-lab"]:
+            self.assertNotIn(b"\r", file.read_bytes(), file.name)
+
+    def test_labs_from_before_virtualbox(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)):
+            (Path(folder) / "demo").mkdir()
+            old = lab("aio")
+            del old["provider"]
+            wl.save_lab(old)
+            self.assertEqual(wl.load_lab("demo")["provider"], "libvirt")
 
     def test_parse_states(self):
         text = "1,manager,provider-name,libvirt\n1,manager,state,shutoff\n1,,ui,info,x"

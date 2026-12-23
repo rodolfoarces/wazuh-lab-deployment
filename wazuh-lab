@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Deploy Wazuh lab environments on local VMs with Vagrant (libvirt) and wazuh-ansible."""
+"""Deploy Wazuh lab environments on local VMs with Vagrant and wazuh-ansible."""
 
 import argparse
 import base64
+import ctypes
 import gzip
 import hashlib
 import io
@@ -27,7 +28,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
-HOME = Path(os.environ.get("WAZUH_LAB_HOME") or Path.home() / ".local/share/wazuh-lab")
+WINDOWS = platform.system() == "Windows"
+HOME = Path(os.environ.get("WAZUH_LAB_HOME")
+            or (Path(os.environ["LOCALAPPDATA"]) / "wazuh-lab" if WINDOWS else
+                Path.home() / ".local/share/wazuh-lab"))
 LABS = HOME / "labs"
 CACHE = HOME / "cache"
 WORK = "/home/vagrant/wazuh-lab"  # on the machine that runs Ansible, during a deployment
@@ -37,7 +41,13 @@ DEFAULT_REF = "v5.0.0"
 ANSIBLE_URL = "https://github.com/wazuh/wazuh-ansible"
 PACKAGES_URL = "https://packages.wazuh.com"
 URLS_FILE = "roles/vars/artifact_urls.yaml"  # in wazuh-ansible 5.x
-SUBNETS = [ipaddress.ip_network(f"10.77.{n}.0/24") for n in range(1, 255)]
+PROVIDERS = ("libvirt", "virtualbox")
+# VirtualBox on Linux accepts only 192.168.56.0/21 for these networks. The first /24 of it is what
+# VirtualBox uses by default, so it comes last.
+SUBNETS = {
+    "libvirt": [ipaddress.ip_network(f"10.77.{n}.0/24") for n in range(1, 255)],
+    "virtualbox": [ipaddress.ip_network(f"192.168.{n}.0/24") for n in (*range(57, 64), 56)],
+}
 
 TOPOLOGIES = {
     "aio": {
@@ -86,19 +96,34 @@ def lab_dir(name):
     return LABS / name
 
 
+def write_text(path, text):
+    """Write a file that a Linux machine may read: Windows would change its line ends."""
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def make_writable(function, path, _error):
+    """For shutil.rmtree. Windows does not delete read-only files, such as some certificates."""
+    os.chmod(path, 0o700)
+    function(path)
+
+
+def read_lab(path):
+    return {"provider": "libvirt", **json.loads(path.read_text(encoding="utf-8"))}
+
+
 def load_lab(name):
     path = lab_dir(name) / "lab.json"
     if not path.is_file():
         raise LabError(f"There is no lab named '{name}'. See: wazuh-lab list")
-    return json.loads(path.read_text())
+    return read_lab(path)
 
 
 def save_lab(lab):
-    (lab_dir(lab["name"]) / "lab.json").write_text(json.dumps(lab, indent=2) + "\n")
+    write_text(lab_dir(lab["name"]) / "lab.json", json.dumps(lab, indent=2) + "\n")
 
 
 def all_labs():
-    return [json.loads(p.read_text()) for p in sorted(LABS.glob("*/lab.json"))]
+    return [read_lab(p) for p in sorted(LABS.glob("*/lab.json"))]
 
 
 def component_ip(lab, component):
@@ -120,7 +145,7 @@ def read_password(lab, key):
 
 
 def valid_name(name):
-    # Also a libvirt domain and network name.
+    # Also part of the names of the machines, and of the libvirt network.
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?", name):
         raise argparse.ArgumentTypeError(
             "use up to 30 lower case letters, digits and hyphens, without a hyphen at the ends")
@@ -134,19 +159,41 @@ def memory_override(text):
     return machine, int(value)
 
 
-def host_networks():
+def host_networks(provider):
     """Networks this host already routes to, so that a lab does not shadow one of them."""
-    routes = json.loads(output(["ip", "-j", "-4", "route"]))
-    return [ipaddress.ip_network(r["dst"], strict=False) for r in routes if r["dst"] != "default"]
+    if WINDOWS:
+        networks = parse_windows_routes(output(["route", "print", "-4"]))
+    else:
+        routes = json.loads(output(["ip", "-j", "-4", "route"]))
+        networks = [ipaddress.ip_network(r["dst"], strict=False)
+                    for r in routes if r["dst"] != "default"]
+    if provider == "virtualbox":
+        # VirtualBox keeps the network of a deleted lab, and Vagrant uses it again.
+        kept = parse_host_only_networks(output([vboxmanage(), "list", "hostonlyifs"]))
+        networks = [n for n in networks if not any(n.subnet_of(k) for k in kept)]
+    return networks
 
 
-def pick_subnet(requested, labs, routes):
+def parse_windows_routes(text):
+    """The networks in `route print`, whose headings depend on the language of Windows."""
+    pairs = re.findall(r"^ *(\d+\.\d+\.\d+\.\d+) +(\d+\.\d+\.\d+\.\d+) ", text, re.M)
+    return [ipaddress.ip_network(f"{address}/{mask}", strict=False)
+            for address, mask in pairs if mask != "0.0.0.0"]
+
+
+def parse_host_only_networks(text):
+    pairs = re.findall(r"^IPAddress: +(\S+)\s+^NetworkMask: +(\S+)", text, re.M)
+    return [ipaddress.ip_network(f"{address}/{mask}", strict=False)
+            for address, mask in pairs if mask != "0.0.0.0"]
+
+
+def pick_subnet(requested, labs, routes, provider="libvirt"):
     used = [ipaddress.ip_network(lab["subnet"]) for lab in labs] + routes
-    for subnet in [requested] if requested else SUBNETS:
+    for subnet in [requested] if requested else SUBNETS[provider]:
         if not any(subnet.overlaps(other) for other in used):
             return subnet
     raise LabError(f"The subnet {requested} is already in use on this host" if requested
-                   else "No free 10.77.x.0/24 subnet is left. Pass one with --subnet")
+                   else "All the subnets for labs are in use. Pass another one with --subnet")
 
 
 def wazuh_version(text):
@@ -192,7 +239,7 @@ def inventory_hosts(topology, machine, ref):
     return [[f"{component}s", component] for component in machine["components"]]
 
 
-def build_lab(name, topology, subnet, box, ref, memory=()):
+def build_lab(name, topology, subnet, box, ref, memory=(), provider="libvirt"):
     machines = json.loads(json.dumps(TOPOLOGIES[topology]["machines"]))
     names = [m["name"] for m in machines]
     for target, value in memory:
@@ -205,8 +252,8 @@ def build_lab(name, topology, subnet, box, ref, memory=()):
     for offset, machine in enumerate(machines, start=10):
         machine["ip"] = str(subnet[offset])
         machine["hosts"] = inventory_hosts(topology, machine, ref)
-    return {"name": name, "topology": topology, "subnet": str(subnet), "box": box,
-            "ansible_ref": ref, "machines": machines}
+    return {"name": name, "provider": provider, "topology": topology, "subnet": str(subnet),
+            "box": box, "ansible_ref": ref, "machines": machines}
 
 
 def controller(lab):
@@ -215,7 +262,8 @@ def controller(lab):
 
 
 def machine_key(lab, machine):
-    return lab_dir(lab["name"]) / ".vagrant/machines" / machine["name"] / "libvirt/private_key"
+    return (lab_dir(lab["name"]) / ".vagrant/machines" / machine["name"] / lab["provider"]
+            / "private_key")
 
 
 def render_inventory(lab):
@@ -269,17 +317,18 @@ def write_credentials(directory):
         path = directory / key
         if not path.is_file():
             path.touch(mode=0o600)
-            path.write_text(generate_password() + "\n")
+            write_text(path, generate_password() + "\n")
 
 
 # --- package cache ---------------------------------------------------------------------------
 
 
 def package_architecture():
-    """The Debian name of this host's architecture, which is also that of its KVM machines."""
+    """The Debian name of this host's architecture, which is also that of its machines."""
     machine = platform.machine()
     try:
-        return {"x86_64": "amd64", "aarch64": "arm64"}[machine]
+        return {"x86_64": "amd64", "amd64": "amd64",
+                "aarch64": "arm64", "arm64": "arm64"}[machine.lower()]
     except KeyError:
         raise LabError(f"Wazuh has no packages for {machine}")
 
@@ -355,19 +404,20 @@ def cache_package(package):
     CACHE.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     # Written under another name first, so that an interrupted download is never taken for the package.
-    with tempfile.NamedTemporaryFile(dir=CACHE, prefix=".download-", delete=False) as file:
-        try:
-            with fetch(package["url"]) as reply:
-                while block := reply.read(1 << 20):
-                    file.write(block)
-                    digest.update(block)
-            file.flush()
-            if file.tell() != package["size"] or package["sha256"] not in (None, digest.hexdigest()):
-                raise LabError(f"{package['file']} arrived incomplete or modified")
-            os.replace(file.name, path)
-        except BaseException:
-            os.unlink(file.name)
-            raise
+    # Windows cannot rename or delete an open file, so both come after closing it.
+    file = tempfile.NamedTemporaryFile(dir=CACHE, prefix=".download-", delete=False)
+    try:
+        with file, fetch(package["url"]) as reply:
+            while block := reply.read(1 << 20):
+                file.write(block)
+                digest.update(block)
+            size = file.tell()
+        if size != package["size"] or package["sha256"] not in (None, digest.hexdigest()):
+            raise LabError(f"{package['file']} arrived incomplete or modified")
+        os.replace(file.name, path)
+    except BaseException:
+        os.unlink(file.name)
+        raise
     return str(path)
 
 
@@ -399,7 +449,25 @@ def local_urls(listing, files, folder):
 
 
 def output(command):
-    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    try:
+        return subprocess.run(command, check=True, capture_output=True, text=True,
+                              errors="replace").stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise LabError(f"Could not run {command[0]}: {getattr(error, 'stderr', None) or error}")
+
+
+def vboxmanage():
+    """VBoxManage, which the Windows installer does not add to the PATH."""
+    folder = os.environ.get("VBOX_MSI_INSTALL_PATH") or os.path.join(
+        os.environ.get("ProgramFiles", ""), "Oracle", "VirtualBox")
+    return (shutil.which("VBoxManage") or (WINDOWS and shutil.which("VBoxManage", path=folder))
+            or "VBoxManage")
+
+
+def default_provider():
+    if WINDOWS or (not shutil.which("virsh") and shutil.which(vboxmanage())):
+        return "virtualbox"
+    return "libvirt"
 
 
 def step(text):
@@ -408,7 +476,7 @@ def step(text):
 
 def vagrant(lab, *args, check=True):
     env = {**os.environ, "VAGRANT_CWD": str(lab_dir(lab["name"])),
-           "VAGRANT_DEFAULT_PROVIDER": "libvirt"}
+           "VAGRANT_DEFAULT_PROVIDER": lab["provider"]}
     code = subprocess.run(["vagrant", *args], env=env).returncode
     if check and code:
         raise LabError(f"vagrant {args[0]} failed (exit code {code})")
@@ -419,7 +487,7 @@ def ssh(lab, machine, command, stdin=None, terminal=False, check=True, capture=F
     """Run a command on a machine. `stdin` is what it reads: bytes, an open file, or nothing."""
     known_hosts = lab_dir(lab["name"]) / "known_hosts"
     arguments = ["ssh", "-i", str(machine_key(lab, machine)), "-o", "IdentitiesOnly=yes",
-                 "-o", f'UserKnownHostsFile="{known_hosts}"',
+                 "-o", f'UserKnownHostsFile="{known_hosts.as_posix()}"',
                  "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR",
                  "-o", "ServerAliveInterval=30", *(["-t"] if terminal else []),
                  f"vagrant@{machine['ip']}", command]
@@ -478,8 +546,10 @@ def unpack_state(content, playbooks):
     """Keep the passwords and certificates that the playbooks left on the controller."""
     with tarfile.open(fileobj=io.BytesIO(content)) as archive:
         for entry in archive:
-            if entry.isfile():
-                (playbooks / entry.name).unlink(missing_ok=True)  # it can be read-only
+            path = playbooks / entry.name
+            if entry.isfile() and path.exists():  # it can be read-only
+                path.chmod(0o600)
+                path.unlink()
             archive.extract(entry, playbooks, filter="data")
 
 
@@ -528,19 +598,20 @@ def install_wazuh(lab, playbooks, use_cache=True):
         # The role skips the certificates when their folder exists, also after a run that failed there.
         certificates = playbooks / "playbooks/indexer/certificates"
         if not (certificates / "wazuh-certificates/node-2.pem").is_file():
-            shutil.rmtree(certificates, ignore_errors=True)
+            if certificates.exists():
+                shutil.rmtree(certificates, onexc=make_writable)
         # --become, because the playbooks of the single components do not ask for root themselves.
         arguments = ["--become", "-e", "@../playbooks/wazuh-4-vars.yml",
                      *(f"playbooks/{name}" for name in PLAYBOOKS_4[lab["topology"]]),
                      "../playbooks/wazuh-4-passwords.yml"]
     elif files:
-        (playbooks / URLS_FILE).write_text(local_urls(listing, files, folder))
+        write_text(playbooks / URLS_FILE, local_urls(listing, files, folder))
         arguments = [f"wazuh-{lab['topology']}.yml", "-e", "source=custom"]
     else:
         # The playbook keeps a list that is there, which can be that of a run with the cache.
         (playbooks / URLS_FILE).unlink(missing_ok=True)
         arguments = [f"wazuh-{lab['topology']}.yml"]
-    (playbooks / "inventory.ini").write_text(render_inventory(lab))
+    write_text(playbooks / "inventory.ini", render_inventory(lab))
 
     step(f"Setting up Ansible on {machine['name']}")
     ssh(lab, machine, f"mkdir -p -m 700 {WORK} && cd {WORK} && rm -rf wazuh-ansible playbooks keys "
@@ -575,11 +646,20 @@ def parse_states(text):
     return states
 
 
-def available_memory_mb():
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) // 1024
-    return 0
+def host_memory_mb():
+    """The total and the available memory of this host."""
+    if WINDOWS:
+        class Status(ctypes.Structure):  # MEMORYSTATUSEX
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                        *((name, ctypes.c_ulonglong) for name in (
+                            "total", "available", "total_page", "available_page", "total_virtual",
+                            "available_virtual", "available_extended"))]
+        status = Status(length=ctypes.sizeof(Status))
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+        return status.total >> 20, status.available >> 20
+    values = dict(re.findall(r"^(MemTotal|MemAvailable): +(\d+)",
+                             Path("/proc/meminfo").read_text(), re.M))
+    return int(values["MemTotal"]) // 1024, int(values["MemAvailable"]) // 1024
 
 
 def unclaimed_memory_mb(stats):
@@ -592,14 +672,26 @@ def unclaimed_memory_mb(stats):
     return total // 1024
 
 
-def free_memory_mb():
-    stats = output(["virsh", "-c", "qemu:///system", "domstats", "--balloon", "--list-running"])
-    return max(0, available_memory_mb() - unclaimed_memory_mb(stats))
+def free_memory_mb(provider):
+    total, available = host_memory_mb()
+    if provider == "libvirt":
+        stats = output(["virsh", "-c", "qemu:///system", "domstats", "--balloon", "--list-running"])
+        return max(0, available - unclaimed_memory_mb(stats))
+    # VirtualBox does not tell how much of its memory a machine uses, so count all of it as used.
+    machines = output([vboxmanage(), "list", "--long", "runningvms"])
+    given = sum(map(int, re.findall(r"^Memory size:? +(\d+) ?MB", machines, re.M)))
+    return max(0, min(available, total - given))
+
+
+def running_machines(provider):
+    if provider == "libvirt":
+        return output(["virsh", "-c", "qemu:///system", "list", "--name"]).split()
+    return re.findall(r'^"(.+)" \{', output([vboxmanage(), "list", "runningvms"]), re.M)
 
 
 def check_memory(lab, force, states):
     needed = sum(m["memory_mb"] for m in lab["machines"] if states.get(m["name"]) != "running")
-    free = free_memory_mb()
+    free = free_memory_mb(lab["provider"])
     if needed > free and not force:
         raise LabError(f"The machines to start need {needed} MB of memory and this host has "
                        f"{free} MB free for them. Stop another lab, or use --force")
@@ -658,30 +750,40 @@ def describe(code, body):
     return f"HTTP {code}" if code else body.decode(errors="replace")
 
 
-def doctor_checks():
+def doctor_checks(provider):
     def runs(*command):
         try:
-            return subprocess.run(command, capture_output=True, text=True, timeout=60)
+            return subprocess.run(command, capture_output=True, text=True, errors="replace",
+                                  timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             return None
 
     def ok(result):
         return result is not None and result.returncode == 0
 
-    yield ("KVM", os.access("/dev/kvm", os.R_OK | os.W_OK),
-           "enable virtualization in the firmware, and add your user to the kvm group")
-    yield ("libvirt", ok(runs("virsh", "-c", "qemu:///system", "list")),
-           "install libvirt-daemon-system, and add your user to the libvirt group")
+    if provider == "libvirt":
+        yield ("KVM", os.access("/dev/kvm", os.R_OK | os.W_OK),
+               "enable virtualization in the firmware, and add your user to the kvm group")
+        yield ("libvirt", ok(runs("virsh", "-c", "qemu:///system", "list")),
+               "install libvirt-daemon-system, and add your user to the libvirt group")
+    else:
+        version = runs(vboxmanage(), "--version")
+        # It only warns when its kernel module is missing, and no machine starts then.
+        yield ("VirtualBox", ok(version) and "WARNING" not in version.stdout + version.stderr,
+               "install it from https://www.virtualbox.org/wiki/Downloads")
     yield ("Vagrant", ok(runs("vagrant", "--version")),
            "install it from https://developer.hashicorp.com/vagrant/install")
-    plugins = runs("vagrant", "plugin", "list")
-    yield ("vagrant-libvirt", ok(plugins) and "vagrant-libvirt" in plugins.stdout,
-           "install libvirt-dev and ruby-dev, then: vagrant plugin install vagrant-libvirt")
-    yield ("ssh", shutil.which("ssh") is not None, "install an OpenSSH client")
+    if provider == "libvirt":
+        plugins = runs("vagrant", "plugin", "list")
+        yield ("vagrant-libvirt", ok(plugins) and "vagrant-libvirt" in plugins.stdout,
+               "install libvirt-dev and ruby-dev, then: vagrant plugin install vagrant-libvirt")
+    yield ("ssh", shutil.which("ssh") is not None,
+           "add the optional feature 'OpenSSH Client' in the Windows settings" if WINDOWS else
+           "install an OpenSSH client")
 
 
-def require_host():
-    missing = [f"  {name}: {fix}" for name, ok, fix in doctor_checks() if not ok]
+def require_host(provider):
+    missing = [f"  {name}: {fix}" for name, ok, fix in doctor_checks(provider) if not ok]
     if missing:
         raise LabError("This host is missing:\n" + "\n".join(missing))
 
@@ -689,22 +791,24 @@ def require_host():
 # --- commands --------------------------------------------------------------------------------
 
 
-def cmd_doctor(_args):
+def cmd_doctor(args):
     passed = True
-    for name, ok, fix in doctor_checks():
+    provider = args.provider or default_provider()
+    print(f"Checking this host for labs on {provider}\n")
+    for name, ok, fix in doctor_checks(provider):
         print(f"  {'ok     ' if ok else 'MISSING'}  {name}" + ("" if ok else f": {fix}"))
         passed = passed and ok
-    print(f"\n  {available_memory_mb()} MB of memory available")
+    print(f"\n  {host_memory_mb()[1]} MB of memory available")
     return 0 if passed else 1
 
 
 def cmd_up(args):
-    require_host()
     base = lab_dir(args.name)
     if (base / "lab.json").is_file():
         lab = load_lab(args.name)
+        require_host(lab["provider"])
         if any(v is not None for v in (args.topology, args.subnet, args.box, args.ref,
-                                         args.wazuh)) \
+                                         args.wazuh, args.provider)) \
                 or args.memory:
             raise LabError(f"The lab '{args.name}' already exists, so its settings cannot change. "
                            "Run 'up' without options to resume it, or destroy it first")
@@ -713,10 +817,12 @@ def cmd_up(args):
                   "they could undo changes made to it (use --redeploy to run them)")
             return cmd_start(args)
     else:
+        provider = args.provider or default_provider()
+        require_host(provider)
         ref = args.ref or (resolve_version(args.wazuh) if args.wazuh else DEFAULT_REF)
         lab = build_lab(args.name, args.topology or "aio",
-                        pick_subnet(args.subnet, all_labs(), host_networks()),
-                        args.box or DEFAULT_BOX, ref, args.memory)
+                        pick_subnet(args.subnet, all_labs(), host_networks(provider), provider),
+                        args.box or DEFAULT_BOX, ref, args.memory, provider)
         check_memory(lab, args.force, states={})  # before anything of the lab exists
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         shutil.copy(REPO / "templates/Vagrantfile", base / "Vagrantfile")
@@ -775,13 +881,14 @@ def describe_state(lab, running):
 
 def cmd_list(_args):
     labs = all_labs()
-    running = output(["virsh", "-c", "qemu:///system", "list", "--name"]).split() if labs else []
+    running = [name for provider in {lab["provider"] for lab in labs}
+               for name in running_machines(provider)]
     if not labs:
         print("No labs. Create one with: wazuh-lab up NAME --topology aio")
     for lab in labs:
         memory = sum(m["memory_mb"] for m in lab["machines"])
         print(f"{lab['name']:<20} {describe_state(lab, running):<15} "
-              f"{lab['topology']:<12} {lab['ansible_ref']:<10} "
+              f"{lab['provider']:<11} {lab['topology']:<12} {lab['ansible_ref']:<10} "
               f"{lab['subnet']:<16} {memory} MB")
 
 
@@ -845,7 +952,7 @@ def cmd_destroy(args):
             print("Nothing was deleted")
             return 1
     vagrant(lab, "destroy", "--force")
-    shutil.rmtree(lab_dir(lab["name"]))
+    shutil.rmtree(lab_dir(lab["name"]), onexc=make_writable)
     print(f"Deleted the lab '{lab['name']}'")
 
 
@@ -870,14 +977,20 @@ def build_parser():
             sub.add_argument("name", type=valid_name, help="lab name")
         return sub
 
-    command("doctor", cmd_doctor, "Check that this host can run labs", lab=False)
+    provider = {"choices": PROVIDERS, "help": "what runs the machines (default on this host: "
+                                              f"{default_provider()})"}
+    command("doctor", cmd_doctor, "Check that this host can run labs", lab=False).add_argument(
+        "--provider", **provider)
     up = command("up", cmd_up, "Create a lab, or resume one whose deployment did not finish")
     up.add_argument("-t", "--topology", choices=TOPOLOGIES, help="default: aio. " + "; ".join(
         f"{name}: {t['description']}" for name, t in TOPOLOGIES.items()))
+    up.add_argument("--provider", **provider)
     up.add_argument("--memory", type=memory_override, action="append", default=[],
                     metavar="[MACHINE=]MB", help="memory of every machine, or of one (repeatable)")
-    up.add_argument("--subnet", type=subnet_argument, help="default: a free 10.77.x.0/24")
-    up.add_argument("--box", help=f"Vagrant box with a libvirt version (default: {DEFAULT_BOX})")
+    up.add_argument("--subnet", type=subnet_argument,
+                    help="default: a free 10.77.x.0/24, or 192.168.56-63.0/24 on VirtualBox")
+    up.add_argument("--box", help="Vagrant box, with a version for the provider "
+                                  f"(default: {DEFAULT_BOX})")
     version = up.add_mutually_exclusive_group()
     version.add_argument("-w", "--wazuh", type=wazuh_version, metavar="VERSION",
                          help="Wazuh version: 4 or 4.14 for the latest release of that series, or an "
