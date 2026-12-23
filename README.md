@@ -14,6 +14,43 @@ The default topology is `aio`. Use `distributed` when a lab needs the manager on
 
 The machines run Ubuntu 24.04.
 
+## Quickstart
+
+This deploys Wazuh 5.0 on one virtual machine. It needs 8 GB of free memory, and takes about 10 minutes plus the
+downloads. On Windows, run `.\wazuh-lab.cmd` instead of `./wazuh-lab`.
+
+1. Clone this repository. It is private, so you need access to it and an SSH key in your GitHub account:
+
+   ```bash
+   git clone git@github.com:rodolfoarces/wazuh-lab-deployment.git
+   ```
+
+   ```bash
+   cd wazuh-lab-deployment
+   ```
+
+2. Check this host. If something is missing, this says how to install it (see also [Requirements](#requirements)):
+
+   ```bash
+   ./wazuh-lab doctor
+   ```
+
+3. Create the lab `demo`:
+
+   ```bash
+   ./wazuh-lab up demo --wazuh 5.0
+   ```
+
+4. The last lines show the address of the dashboard. Open it in a browser of this host, accept the warning about the
+   certificate, and sign in as `admin` with the password that this prints:
+
+   ```bash
+   ./wazuh-lab credentials demo
+   ```
+
+When you finish, `./wazuh-lab stop demo` shuts the lab down and keeps it for later, and `./wazuh-lab destroy demo`
+deletes it.
+
 ## Requirements
 
 `wazuh-lab doctor` checks what is needed, and says how to fix what is missing. Every host needs Internet access.
@@ -87,10 +124,10 @@ older releases may not work with a current Ansible.
 
 ### Package cache
 
-The first lab of each version downloads the Wazuh packages (1 to 2 GB) for this host's architecture to
-the `cache` folder (see [Where things are](#where-things-are)). Later labs copy them from there. Every machine still verifies the packages
-before it installs them. The cache saves the download, not much time when the connection is fast: installing the
-packages takes longer than downloading them.
+The first lab of each version downloads the Wazuh packages (1 to 2 GB) for this host's architecture to the `cache`
+folder (see [Where things are](#where-things-are)). Later labs copy them from there. Every machine still verifies the
+packages before it installs them. The cache saves the download, not much time when the connection is fast: installing
+the packages takes longer than downloading them.
 
 - `./wazuh-lab up demo --no-cache` lets the machines download the packages themselves, without reading or
   filling the cache.
