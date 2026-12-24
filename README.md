@@ -141,6 +141,44 @@ dashboard:
 Without a machine name, `ssh` opens the first one: `manager` in a distributed lab. In an all-in-one lab with an agent,
 the machines are `wazuh` and `agent`. `./wazuh-lab status demo3` lists the machines of a lab and their addresses.
 
+### Reaching a lab from other computers
+
+A lab is reachable only from this host. `--expose` creates a lab that other computers can reach too, through ports
+of this host:
+
+```bash
+./wazuh-lab up demo5 --expose
+```
+
+| Port of this host | Leads to |
+|---|---|
+| 8443 | The dashboard: `https://THIS-HOST:8443` |
+| 55000 | The manager API |
+| 9200 | The indexer API |
+| 1514 and 1515 | The manager ports for agents |
+| 1517 | In a 5.x lab, one more manager port for agents |
+
+When a port is taken, by another lab or by another program, the lab gets the next free one. `up` prints the ports
+it chose, `status` checks that they are open, and they are in the lab's `lab.json`.
+
+- This host's firewall must allow the ports. `wazuh-lab` does not change it.
+- Anyone who can reach this host can then reach the lab, which is not hardened for that: use it on a network you
+  trust.
+- The ports are open while the lab runs. If `status` reports one as closed, stop and start the lab.
+- The certificates name this host's address as it was when the lab was deployed (see
+  [Certificates](#certificates)).
+- An agent on another computer uses this host's address as the address of the manager. A 5.x agent enrolls with
+  a token, which the manager creates for an address that its certificates name. In the manager's machine:
+
+  ```bash
+  sudo /var/wazuh-manager/bin/wazuh-manager-authd --create-enrollment-token --address ADDRESS-OF-THIS-HOST \
+      --ttl 1d --max-uses 1 --description "an agent outside the lab"
+  ```
+
+  The token carries the address and not the ports, so this needs the agent ports at their own numbers on this
+  host. When one of them was taken and the lab got another, agents on other computers cannot use it.
+- A lab that already exists cannot be exposed: create another one with `--expose`.
+
 ### Wazuh version
 
 Labs run Wazuh 5.0.0 unless you choose another version with `--wazuh`:
@@ -204,6 +242,8 @@ undo changes made to the Wazuh configuration.
 Options of `up` for a new lab:
 
 - `--agent` adds a machine with a Wazuh agent (see [Linux agent](#linux-agent)).
+- `--expose` lets other computers reach the lab (see
+  [Reaching a lab from other computers](#reaching-a-lab-from-other-computers)).
 - `--memory 6144` sets the memory of every machine, and `--memory manager=2048` that of one.
 - `--subnet 10.80.0.0/24` replaces the subnet chosen for the lab: a free `10.77.x.0/24`, or on VirtualBox
   one from `192.168.56.0/24` to `192.168.63.0/24`. VirtualBox on Linux allows no others by default.
@@ -213,8 +253,8 @@ Options of `up` for a new lab:
 
 `up` and `start` refuse to run when the host does not have enough free memory. `--force` skips that check.
 
-The labs are reachable only from this host. The browser warns about the dashboard certificate because the
-lab's own CA signs it.
+The labs are reachable only from this host, unless they were created with `--expose`. The browser warns about the
+dashboard certificate because the lab's own CA signs it.
 
 ## Where things are
 
@@ -239,6 +279,10 @@ Labs run the playbooks of wazuh-ansible as they are:
 | 5.x | `wazuh-aio.yml` | `wazuh-distributed.yml` |
 | 4.x | `wazuh-single.yml` | `wazuh-indexer.yml`, `wazuh-manager-oss.yml` and `wazuh-dashboard.yml` |
 
+After them, an all-in-one lab runs [playbooks/wazuh-aio-indexer.yml](playbooks/wazuh-aio-indexer.yml). The
+playbooks of wazuh-ansible make the indexer listen only on the machine's address in the lab; this makes it listen
+on every address of the machine, so that it also answers at `127.0.0.1` inside it.
+
 The agent of a 5.x lab comes from `wazuh-agent.yml`, which creates an enrollment token on the manager. The agent
 playbook of 4.x is an example to fill in, so a 4.x lab applies its role with
 [playbooks/wazuh-4-agent.yml](playbooks/wazuh-4-agent.yml), and the agent enrolls by itself.
@@ -247,8 +291,28 @@ The 5.x playbooks generate their own passwords. The 4.x ones use well-known defa
 
 - gives them the addresses and random indexer and dashboard passwords as variables
   ([playbooks/wazuh-4-vars.yml](playbooks/wazuh-4-vars.yml));
+- creates the certificates before them, for every address of each machine
+  ([playbooks/wazuh-4-certificates.yml](playbooks/wazuh-4-certificates.yml); see [Certificates](#certificates));
 - then changes the passwords of the Wazuh server API, which they have no variable for
   ([playbooks/wazuh-4-passwords.yml](playbooks/wazuh-4-passwords.yml)).
+
+### Certificates
+
+The playbooks of wazuh-ansible issue certificates for the address of each machine in the lab. A lab adds the other
+addresses that reach the machine: `127.0.0.1`, the machine's other addresses, such as the one Vagrant manages it
+through, and, in a lab created with `--expose`, the address of this host.
+
+| | Certificates with those addresses | Playbook |
+|---|---|---|
+| 5.x | The manager ones: agent listener and API | [wazuh-5-addresses.yml](playbooks/wazuh-5-addresses.yml) |
+| 4.x | The indexer, dashboard and manager ones | [wazuh-4-certificates.yml](playbooks/wazuh-4-certificates.yml) |
+
+In 5.x, enrollment tokens depend on the certificate of the agent listener, and the playbook sets the variables that
+wazuh-ansible has for its names. In 4.x, the certificate tool allows one address for each certificate, so the
+playbook issues them again with the same keys and CA.
+
+The address of this host is read when the lab is deployed. If it changes, `up NAME --redeploy` issues the 4.x
+certificates again. A 5.x lab keeps the certificates it was deployed with, so it needs a new lab.
 
 ## Tests
 

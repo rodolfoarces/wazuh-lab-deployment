@@ -18,6 +18,17 @@ Vagrant.configure("2") do |config|
         libvirt__network_name: "wazuh-lab-#{lab['name']}",
         libvirt__dhcp_enabled: false
 
+      # The ports that --expose opens on every address of this host.
+      (machine["forwarded_ports"] || []).each do |port|
+        options = { guest: port["guest"], host: port["host"], host_ip: "0.0.0.0" }
+        # A service that listens only on the address in the lab: the indexer of a distributed lab.
+        options[:guest_ip] = port["guest_ip"] if port["guest_ip"]
+        # libvirt forwards with ssh, from inside the machine: to its address in the lab, where the
+        # services answer. gateway_ports lets ssh accept connections from other computers.
+        options.merge!(guest_ip: machine["ip"], gateway_ports: true) if lab["provider"] == "libvirt"
+        node.vm.network "forwarded_port", **options
+      end
+
       node.vm.provider "libvirt" do |libvirt|
         libvirt.default_prefix = "wazuh-lab-#{lab['name']}-"
         libvirt.cpus = machine["cpus"]

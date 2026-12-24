@@ -80,14 +80,20 @@ class LabTest(unittest.TestCase):
                 mock.patch.object(wl, "pack"), mock.patch("builtins.print"):
             demo = lab("distributed", agent=True)
             wl.install_wazuh(demo, Path(folder), use_cache=False)
-            self.assertEqual(ansible.call_args_list, [mock.call(demo, "wazuh-distributed.yml"),
-                                                      mock.call(demo, "wazuh-agent.yml")])
+            self.assertEqual(ansible.call_args_list, [
+                mock.call(demo, "../playbooks/wazuh-5-addresses.yml", "wazuh-distributed.yml"),
+                mock.call(demo, "wazuh-agent.yml", "-e",
+                          "wazuh_enrollment_token_address=10.77.1.10")])
             ansible.reset_mock()
             old = lab("aio", ref="v4.14.12", agent=True)
             wl.install_wazuh(old, Path(folder), use_cache=False)
             [call] = ansible.call_args_list
-            self.assertEqual(call.args[-2:], ("../playbooks/wazuh-4-passwords.yml",
+            self.assertEqual(call.args[-3:], ("../playbooks/wazuh-4-passwords.yml",
+                                              "../playbooks/wazuh-aio-indexer.yml",
                                               "../playbooks/wazuh-4-agent.yml"))
+            self.assertEqual(call.args[1:6], ("--become", "-e", "@../playbooks/wazuh-4-vars.yml",
+                                             "../playbooks/wazuh-4-certificates.yml",
+                                             "playbooks/wazuh-single.yml"))
             ansible.reset_mock()
             wl.install_wazuh(lab("aio", ref="v4.14.12"), Path(folder), use_cache=False)
             self.assertNotIn("../playbooks/wazuh-4-agent.yml", ansible.call_args.args)
@@ -111,6 +117,72 @@ class LabTest(unittest.TestCase):
             self.assertEqual(wl.main(["ssh", "demo", "indexer"]), 1)
             self.assertIn("(manager, indexer-dashboard, agent)",
                           "".join(c.args[0] for c in stderr.write.call_args_list))
+
+    def test_exposed_ports(self):
+        demo = lab("distributed", agent=True)
+        wl.expose(demo, lambda first: first)
+        self.assertEqual([m.get("forwarded_ports") for m in demo["machines"]], [
+            [{"name": "manager API", "guest": 55000, "host": 55000},
+             *({"name": f"agent port {n}", "guest": n, "host": n} for n in (1514, 1515, 1517))],
+            [{"name": "indexer API", "guest": 9200, "host": 9200, "guest_ip": "10.77.1.11"},
+             {"name": "dashboard", "guest": 443, "host": 8443}], None])
+        old = lab("aio", ref="v4.14.12")
+        wl.expose(old, lambda first: first + 1)
+        self.assertEqual([(p["guest"], p["host"]) for p in wl.forwarded_ports(old)],
+                         [(9200, 9201), (55000, 55001), (1514, 1515), (1515, 1516), (443, 8444)])
+        self.assertNotIn("guest_ip", wl.forwarded_ports(old)[0])  # it listens on every address
+        self.assertEqual(wl.forwarded_ports(lab("aio")), [])
+
+    def test_exposed_labs_tell_the_certificates_the_address_of_the_host(self):
+        self.assertNotIn("lab_host_addresses", wl.render_inventory(lab("aio")))
+        self.assertTrue(wl.render_inventory(lab("aio"), ["192.168.1.20"]).endswith(
+            "\nlab_host_addresses=[\"192.168.1.20\"]\n"))
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "ansible"), \
+                mock.patch.object(wl, "ssh"), mock.patch.object(wl, "fetch_state"), \
+                mock.patch.object(wl, "pack"), mock.patch("builtins.print"), \
+                mock.patch.object(wl, "host_address", return_value="192.168.1.20"):
+            for ref, exposed, expected in (("v4.14.12", True, True), ("v4.14.12", False, False),
+                                           ("v5.0.0", True, True)):
+                demo = lab("aio", ref=ref)
+                if exposed:
+                    wl.expose(demo, lambda first: first)
+                wl.install_wazuh(demo, Path(folder), use_cache=False)
+                inventory = (Path(folder) / "inventory.ini").read_text()
+                self.assertEqual("192.168.1.20" in inventory, expected, (ref, exposed))
+
+    def test_free_port_skips_other_labs_and_busy_ports(self):
+        reserved = {8443}
+        self.assertEqual(wl.free_port(8443, reserved, lambda port: port != 8444), 8445)
+        self.assertEqual(wl.free_port(8443, reserved, lambda port: True), 8444)
+        with self.assertRaises(wl.LabError):
+            wl.free_port(65535, {65535}, lambda port: True)
+        with wl.socket.socket() as listener:
+            listener.bind(("0.0.0.0", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            self.assertFalse(wl.port_is_free(port))
+            self.assertTrue(wl.port_answers(port))
+        self.assertTrue(wl.port_is_free(port))
+        self.assertFalse(wl.port_answers(port))
+
+    def test_a_second_exposed_lab_gets_other_ports(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "require_host"), mock.patch("builtins.print"), \
+                mock.patch.object(wl, "host_networks", return_value=[]), \
+                mock.patch.object(wl, "port_is_free", return_value=True), \
+                mock.patch.object(wl, "check_memory"), mock.patch.object(wl, "machine_states"), \
+                mock.patch.object(wl, "vagrant"), mock.patch.object(wl, "print_access"), \
+                mock.patch.object(wl, "print_verification", return_value=0), \
+                mock.patch.object(wl, "fetch_ansible"), mock.patch.object(wl, "install_wazuh"):
+            for name in ("one", "two", "three"):
+                (Path(folder) / name / "wazuh-ansible").mkdir(parents=True)
+            wl.main(["up", "one", "--expose"])
+            wl.main(["up", "two"])
+            wl.main(["up", "three", "--expose"])
+            ports = {name: [p["host"] for p in wl.forwarded_ports(wl.load_lab(name))]
+                     for name in ("one", "two", "three")}
+            self.assertEqual(ports, {"one": [9200, 55000, 1514, 1515, 1517, 8443], "two": [],
+                                     "three": [9201, 55001, 1516, 1518, 1519, 8444]})
 
     def test_latest_tag(self):
         tags = ["v4.9.2", "v4.14.9", "v4.14.12", "v4.14.13-rc1", "v5.0.0", "v5.1.0-beta1"]
@@ -270,7 +342,8 @@ class LabTest(unittest.TestCase):
             demo = lab("aio")
             wl.install_wazuh(demo, Path(folder), use_cache=False)
             self.assertFalse(urls.exists())
-            ansible.assert_called_once_with(demo, "wazuh-aio.yml")
+            ansible.assert_called_once_with(demo, "../playbooks/wazuh-5-addresses.yml",
+                                            "wazuh-aio.yml", "../playbooks/wazuh-aio-indexer.yml")
 
     def test_up_never_redeploys_by_itself(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \

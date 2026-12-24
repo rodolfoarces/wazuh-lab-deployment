@@ -15,6 +15,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import ssl
 import string
 import subprocess
@@ -76,6 +77,15 @@ COMPONENT_GROUPS = {
     "manager": ("aio", "managers"),
     "dashboard": ("aio", "dashboards", "wi_cluster"),
     "agent": ("agents",),
+}
+# What --expose publishes on this host, for each component: (name, port of the machine, first choice
+# for the port of this host, only for 5.x). 443 would need root here. A 5.x manager also serves the
+# certificate of its agent listener on 1517.
+EXPOSED = {
+    "indexer": [("indexer API", 9200, 9200, False)],
+    "dashboard": [("dashboard", 443, 8443, False)],
+    "manager": [("manager API", 55000, 55000, False), ("agent port 1514", 1514, 1514, False),
+                ("agent port 1515", 1515, 1515, False), ("agent port 1517", 1517, 1517, True)],
 }
 # What the playbooks create in the folder of wazuh-ansible and need again: passwords and certificates.
 STATE = ("deployment-credentials", "deployment-config-files", "playbooks/indexer")
@@ -261,6 +271,51 @@ def build_lab(name, topology, subnet, box, ref, memory=(), provider="libvirt", a
             "box": box, "ansible_ref": ref, "machines": machines}
 
 
+def expose(lab, pick):
+    """Give the machines the ports to publish. `pick` turns a first choice into a port of this host."""
+    for machine in lab["machines"]:
+        ports = [{"name": name, "guest": guest, "host": pick(host)}
+                 for component in machine["components"]
+                 for name, guest, host, only_5 in EXPOSED.get(component, ())
+                 if not (only_5 and is_wazuh_4(lab["ansible_ref"]))]
+        for port in ports:
+            # Outside an all-in-one lab, the indexer listens only on its address in the lab.
+            if port["guest"] == 9200 and lab["topology"] != "aio":
+                port["guest_ip"] = machine["ip"]
+        if ports:
+            machine["forwarded_ports"] = ports
+
+
+def forwarded_ports(lab):
+    return [port for machine in lab["machines"] for port in machine.get("forwarded_ports", ())]
+
+
+def free_port(first, reserved, is_free):
+    """The first port from `first` on that no lab has and that nothing on this host listens on."""
+    for port in range(first, 65536):
+        if port not in reserved and is_free(port):
+            reserved.add(port)
+            return port
+    raise LabError(f"This host has no free port from {first} on")
+
+
+def port_is_free(port):
+    with socket.socket() as listener:
+        try:
+            listener.bind(("0.0.0.0", port))
+        except OSError:
+            return False
+    return True
+
+
+def port_answers(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+    except OSError:
+        return False
+    return True
+
+
 def lab_components(lab):
     return [c for c in COMPONENT_GROUPS if any(c in m["components"] for m in lab["machines"])]
 
@@ -279,7 +334,17 @@ def machine_key(lab, machine):
             / "private_key")
 
 
-def render_inventory(lab):
+def host_address():
+    """The address of this host that other computers use: the one of its default route."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))  # this sends nothing: it only chooses the route
+        except OSError:
+            return None
+        return probe.getsockname()[0]
+
+
+def render_inventory(lab, host_addresses=()):
     groups = {}
     for machine in lab["machines"]:
         connection = ("ansible_connection=local" if machine == controller(lab) else
@@ -292,7 +357,10 @@ def render_inventory(lab):
         lines += [f"[{group}]", *hosts, ""]
     lines += ["[all:vars]", "ansible_user=vagrant",
               "ansible_ssh_common_args='-o StrictHostKeyChecking=accept-new "
-              f"-o UserKnownHostsFile={WORK}/known_hosts'", ""]
+              f"-o UserKnownHostsFile={WORK}/known_hosts'",
+              # For the certificates of a lab that other computers reach through this host.
+              *([f"lab_host_addresses={json.dumps(list(host_addresses))}"] if host_addresses else []),
+              ""]
     return "\n".join(lines)
 
 
@@ -609,6 +677,9 @@ def install_wazuh(lab, playbooks, use_cache=True):
         ssh(lab, each, "for _ in $(seq 150); do pgrep -x 'dpkg|apt|apt-get|rpm|dnf|yum' >/dev/null "
                        "|| break; sleep 2; done")
     fetch_state(lab, playbooks)
+    # After the playbooks of wazuh-ansible: the indexer of an all-in-one lab listens on every address.
+    extra = ["../playbooks/wazuh-aio-indexer.yml"] if lab["topology"] == "aio" else []
+    options = []
     if old:
         write_credentials(playbooks / "deployment-credentials")
         # The role skips the certificates when their folder exists, also after a run that failed there.
@@ -618,17 +689,21 @@ def install_wazuh(lab, playbooks, use_cache=True):
                 shutil.rmtree(certificates, onexc=make_writable)
         # --become, because the playbooks of the single components do not ask for root themselves.
         arguments = ["--become", "-e", "@../playbooks/wazuh-4-vars.yml",
+                     "../playbooks/wazuh-4-certificates.yml",
                      *(f"playbooks/{name}" for name in PLAYBOOKS_4[lab["topology"]]),
-                     "../playbooks/wazuh-4-passwords.yml",
+                     "../playbooks/wazuh-4-passwords.yml", *extra,
                      *(["../playbooks/wazuh-4-agent.yml"] if agent_machine(lab) else [])]
-    elif files:
-        write_text(playbooks / URLS_FILE, local_urls(listing, files, folder))
-        arguments = [f"wazuh-{lab['topology']}.yml", "-e", "source=custom"]
     else:
-        # The playbook keeps a list that is there, which can be that of a run with the cache.
-        (playbooks / URLS_FILE).unlink(missing_ok=True)
-        arguments = [f"wazuh-{lab['topology']}.yml"]
-    write_text(playbooks / "inventory.ini", render_inventory(lab))
+        if files:
+            write_text(playbooks / URLS_FILE, local_urls(listing, files, folder))
+            options = ["-e", "source=custom"]
+        else:
+            # The playbook keeps a list that is there, which can be that of a run with the cache.
+            (playbooks / URLS_FILE).unlink(missing_ok=True)
+        arguments = ["../playbooks/wazuh-5-addresses.yml", f"wazuh-{lab['topology']}.yml", *extra,
+                     *options]
+    exposed_at = [host_address()] if forwarded_ports(lab) else []
+    write_text(playbooks / "inventory.ini", render_inventory(lab, filter(None, exposed_at)))
 
     step(f"Setting up Ansible on {machine['name']}")
     ssh(lab, machine, f"mkdir -p -m 700 {WORK} && cd {WORK} && rm -rf wazuh-ansible playbooks keys "
@@ -640,7 +715,9 @@ def install_wazuh(lab, playbooks, use_cache=True):
         ansible(lab, *arguments)
         if agent_machine(lab) and not old:  # the 4.x one runs with the playbooks above
             step("Installing the Wazuh agent")
-            ansible(lab, "wazuh-agent.yml", *arguments[1:])
+            # Its token is for the manager's address in the lab, whatever else the certificates name.
+            ansible(lab, "wazuh-agent.yml", *options, "-e",
+                    f"wazuh_enrollment_token_address={component_ip(lab, 'manager')}")
     finally:
         fetch_state(lab, playbooks)
     ssh(lab, machine, f"rm -rf {WORK}")
@@ -769,6 +846,11 @@ def verify_lab(lab):
         reply = ssh(lab, agent, "systemctl is-active wazuh-agent; sudo test -s "
                     "/var/ossec/etc/client.keys && echo enrolled", check=False, capture=True)
         results.append(("agent", *agent_state(reply.stdout.decode(errors="replace"))))
+
+    for port in forwarded_ports(lab):
+        ok = port_answers(port["host"])
+        results.append((f"port {port['host']}", ok, f"forwards to the {port['name']}" if ok
+                        else f"closed, so the {port['name']} is not exposed: stop and start the lab"))
     return results
 
 
@@ -843,7 +925,7 @@ def cmd_up(args):
         require_host(lab["provider"])
         if any(v is not None for v in (args.topology, args.subnet, args.box, args.ref,
                                          args.wazuh, args.provider)) \
-                or args.memory or args.agent:
+                or args.memory or args.agent or args.expose:
             raise LabError(f"The lab '{args.name}' already exists, so its settings cannot change. "
                            "Run 'up' without options to resume it, or destroy it first")
         if lab.get("deployed") and not args.redeploy:
@@ -857,6 +939,9 @@ def cmd_up(args):
         lab = build_lab(args.name, args.topology or "aio",
                         pick_subnet(args.subnet, all_labs(), host_networks(provider), provider),
                         args.box or DEFAULT_BOX, ref, args.memory, provider, args.agent)
+        if args.expose:
+            reserved = {port["host"] for other in all_labs() for port in forwarded_ports(other)}
+            expose(lab, lambda first: free_port(first, reserved, port_is_free))
         check_memory(lab, args.force, states={})  # before anything of the lab exists
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         shutil.copy(REPO / "templates/Vagrantfile", base / "Vagrantfile")
@@ -904,6 +989,8 @@ def print_access(lab):
     print(f"Passwords:  wazuh-lab credentials {lab['name']}")
     for machine in lab["machines"]:
         print(f"SSH:        wazuh-lab ssh {lab['name']} {machine['name']}")
+    for port in forwarded_ports(lab):
+        print(f"Exposed:    port {port['host']} of this host is the {port['name']}")
 
 
 def describe_state(lab, running):
@@ -1025,6 +1112,9 @@ def build_parser():
     up.add_argument("--agent", action="store_true",
                     help="add the machine 'agent', with a Wazuh agent enrolled in the lab's manager "
                          f"({AGENT['cpus']} CPU, {AGENT['memory_mb']} MB)")
+    up.add_argument("--expose", action="store_true",
+                    help="let other computers reach the dashboard, the manager API, the indexer API "
+                         "and the agent ports, through ports of this host")
     up.add_argument("--memory", type=memory_override, action="append", default=[],
                     metavar="[MACHINE=]MB", help="memory of every machine, or of one (repeatable)")
     up.add_argument("--subnet", type=subnet_argument,

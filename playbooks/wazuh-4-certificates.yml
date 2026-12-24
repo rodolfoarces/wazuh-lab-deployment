@@ -1,0 +1,89 @@
+---
+# Runs before the 4.x playbooks of wazuh-ansible. Their certificate tool gives each certificate of the indexer
+# and the dashboard one address only. This creates the certificates with the tasks of the indexer role, as
+# those playbooks would, and then issues the certificate of each node again, with the same key and CA, for every
+# address that reaches its machine: the one in the lab, 127.0.0.1, its other addresses and, in a lab created
+# with --expose, the address of the host (lab_host_addresses, in the inventory). The playbooks find the
+# certificates made, and install them. Runs with the variables of wazuh-4-vars.yml.
+
+- name: Addresses of the machines
+  hosts: aio:managers:wi_cluster
+  become: false
+  gather_facts: true
+  gather_subset: ["!all", "network"]
+
+- name: Certificates with every address of their machine
+  hosts: aio:managers
+  become: false
+  gather_facts: false
+  vars:
+    # Where the roles look for them: next to the playbooks of wazuh-ansible.
+    local_certs_path: "{{ inventory_dir }}/playbooks/indexer/certificates"
+    certificate_nodes:
+      - {name: node-1, host: "{{ (groups['aio'] | default(groups['wi_cluster'])) | first }}"}
+      - {name: node-2, host: "{{ (groups['aio'] | default(groups['managers'])) | first }}"}
+  tasks:
+    - name: Certificates | Read where the roles download the certificate tool from
+      ansible.builtin.include_vars:
+        file: "{{ inventory_dir }}/roles/wazuh/vars/{{ item }}"
+      loop: [repo_vars.yml, repo.yml]
+
+    - name: Certificates | Create them as the indexer role does
+      ansible.builtin.include_role:
+        name: ../wazuh-ansible/roles/wazuh/wazuh-indexer
+        tasks_from: local_actions.yml
+
+    - name: Certificates | Write the addresses of each certificate
+      ansible.builtin.copy:
+        dest: "{{ local_certs_path }}/{{ item.name }}-addresses.conf"
+        mode: "0600"
+        content: |
+          [ req ]
+          prompt = no
+          default_md = sha256
+          distinguished_name = req_distinguished_name
+
+          [ req_distinguished_name ]
+          C = US
+          L = California
+          O = Wazuh
+          OU = Wazuh
+          CN = {{ item.name }}
+
+          [ v3_req ]
+          authorityKeyIdentifier = keyid,issuer
+          basicConstraints = CA:FALSE
+          keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment
+          subjectAltName = {{ addresses | map('regex_replace', '^', 'IP:') | join(', ') }}
+      vars: &addresses
+        machine: "{{ hostvars[item.host] }}"
+        addresses: >-
+          {{ ([machine.private_ip, '127.0.0.1'] + machine.ansible_facts.all_ipv4_addresses | sort
+              + lab_host_addresses | default([])) | unique }}
+      loop: "{{ certificate_nodes }}"
+      loop_control: &label
+        label: "{{ item.name }}"
+
+    # Compared with the certificate itself, so that a run that stopped halfway is finished by the next one.
+    - name: Certificates | Issue again the ones that lack an address
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          cd "{{ local_certs_path }}/wazuh-certificates"
+          wanted="{{ addresses | map('regex_replace', '^', 'IP Address:') | join(', ') }}"
+          current=$(openssl x509 -in {{ item.name }}.pem -noout -ext subjectAltName | sed -n '2s/^ *//p')
+          [ "$current" != "$wanted" ] || exit 0
+          umask 077
+          openssl req -new -key {{ item.name }}-key.pem -out {{ item.name }}.csr \
+              -config ../{{ item.name }}-addresses.conf
+          openssl x509 -req -in {{ item.name }}.csr -CA root-ca.pem -CAkey root-ca.key -CAcreateserial \
+              -out {{ item.name }}.new -extfile ../{{ item.name }}-addresses.conf -extensions v3_req -days 3650
+          mv -f {{ item.name }}.new {{ item.name }}.pem
+          rm -f {{ item.name }}.csr root-ca.srl
+          echo issued
+        executable: /bin/bash
+      vars: *addresses
+      loop: "{{ certificate_nodes }}"
+      loop_control: *label
+      register: certificate_issue
+      changed_when: "'issued' in certificate_issue.stdout"

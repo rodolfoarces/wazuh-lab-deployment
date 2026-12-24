@@ -1,0 +1,41 @@
+---
+# Runs after the playbooks of wazuh-ansible in an all-in-one lab, 4.x or 5.x. They make the indexer listen only
+# on the address of the machine in the lab. This makes it listen on every address of the machine, so that it
+# also answers at 127.0.0.1 and through a port that --expose forwards. network.host stays as the playbooks set
+# it, so the address that the indexer announces, and that the manager and the dashboard use, does not change.
+
+- name: Listening addresses of the indexer
+  hosts: aio
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Indexer | Listen on every address of the machine
+      ansible.builtin.lineinfile:
+        path: /etc/wazuh-indexer/opensearch.yml
+        regexp: '^network\.bind_host:'
+        line: "network.bind_host: 0.0.0.0"
+      register: indexer_bind
+
+    # 401 is the answer to a request without a password. A run that stopped before the restart left the file
+    # changed and the indexer as it was, which this also finds.
+    - name: Indexer | Check whether it already answers at 127.0.0.1
+      ansible.builtin.uri: &local
+        url: https://127.0.0.1:9200/
+        validate_certs: false
+        status_code: [200, 401]
+      register: indexer_local
+      failed_when: false
+      changed_when: false
+
+    - name: Indexer | Restart the indexer
+      ansible.builtin.service:
+        name: wazuh-indexer
+        state: restarted
+      when: indexer_bind is changed or indexer_local.status | default(-1) not in [200, 401]
+
+    - name: Indexer | Wait for the indexer at 127.0.0.1
+      ansible.builtin.uri: *local
+      register: indexer_up
+      until: indexer_up.status | default(-1) in [200, 401]
+      retries: 60
+      delay: 5
