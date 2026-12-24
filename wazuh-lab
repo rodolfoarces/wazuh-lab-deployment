@@ -67,12 +67,15 @@ TOPOLOGIES = {
         ],
     },
 }
+# The machine that --agent adds to a lab of any topology.
+AGENT = {"name": "agent", "cpus": 1, "memory_mb": 1024, "disk_gb": 20, "components": ["agent"]}
 # The inventory groups that run each component. In the 4.x playbooks, wi1 of wi_cluster is the first
 # indexer node and also the dashboard.
 COMPONENT_GROUPS = {
     "indexer": ("aio", "indexers", "wi_cluster"),
     "manager": ("aio", "managers"),
     "dashboard": ("aio", "dashboards", "wi_cluster"),
+    "agent": ("agents",),
 }
 # What the playbooks create in the folder of wazuh-ansible and need again: passwords and certificates.
 STATE = ("deployment-credentials", "deployment-config-files", "playbooks/indexer")
@@ -230,6 +233,8 @@ def is_wazuh_4(ref):
 
 def inventory_hosts(topology, machine, ref):
     """The (inventory group, inventory host) pairs of a machine."""
+    if machine["components"] == ["agent"]:
+        return [["agents", machine["name"]]]
     if topology == "aio":
         return [["aio", machine["name"]]]
     if is_wazuh_4(ref):
@@ -239,12 +244,12 @@ def inventory_hosts(topology, machine, ref):
     return [[f"{component}s", component] for component in machine["components"]]
 
 
-def build_lab(name, topology, subnet, box, ref, memory=(), provider="libvirt"):
-    machines = json.loads(json.dumps(TOPOLOGIES[topology]["machines"]))
+def build_lab(name, topology, subnet, box, ref, memory=(), provider="libvirt", agent=False):
+    machines = json.loads(json.dumps(TOPOLOGIES[topology]["machines"] + [AGENT] * agent))
     names = [m["name"] for m in machines]
     for target, value in memory:
         if target and target not in names:
-            raise LabError(f"--memory: '{target}' is not a machine of {topology} "
+            raise LabError(f"--memory: '{target}' is not a machine of this lab "
                            f"({', '.join(names)})")
         for machine in machines:
             if target in ("", machine["name"]):
@@ -254,6 +259,14 @@ def build_lab(name, topology, subnet, box, ref, memory=(), provider="libvirt"):
         machine["hosts"] = inventory_hosts(topology, machine, ref)
     return {"name": name, "provider": provider, "topology": topology, "subnet": str(subnet),
             "box": box, "ansible_ref": ref, "machines": machines}
+
+
+def lab_components(lab):
+    return [c for c in COMPONENT_GROUPS if any(c in m["components"] for m in lab["machines"])]
+
+
+def agent_machine(lab):
+    return next((m for m in lab["machines"] if "agent" in m["components"]), None)
 
 
 def controller(lab):
@@ -363,16 +376,19 @@ def find_packages(lab, playbooks, arch):
         filebeat = re.search(r"^filebeat_version: *(\S+)", defaults, re.M).group(1)
         with fetch(f"{PACKAGES_URL}/4.x/apt/dists/stable/main/binary-{arch}/Packages.gz") as reply:
             index = gzip.decompress(reply.read()).decode()
-        indexer, manager, beat, dashboard = packages_from_index(index, arch, [
-            ("wazuh-indexer", version), ("wazuh-manager", version), ("filebeat", filebeat),
-            ("wazuh-dashboard", version)])
-        return {"indexer": [indexer], "manager": [manager, beat], "dashboard": [dashboard]}, None
+        wanted = {"indexer": [("wazuh-indexer", version)],
+                  "manager": [("wazuh-manager", version), ("filebeat", filebeat)],
+                  "dashboard": [("wazuh-dashboard", version)], "agent": [("wazuh-agent", version)]}
+        wanted = {component: wanted[component] for component in lab_components(lab)}
+        found = iter(packages_from_index(index, arch, [key for group in wanted.values()
+                                                       for key in group]))
+        return {component: [next(found) for _ in group] for component, group in wanted.items()}, None
 
     url = f"{PACKAGES_URL}/production/5.x/artifact-urls/artifact_urls_{version}.yaml"
     with fetch(url) as reply:
         listing = reply.read().decode()
     packages = {}
-    for component in COMPONENT_GROUPS:
+    for component in lab_components(lab):
         match = re.search(rf'^wazuh_{component}_{arch}_deb: *"?([^"\s]+)', listing, re.M)
         if not match:
             raise LabError(f"{url} has no {component} package for {arch}")
@@ -603,7 +619,8 @@ def install_wazuh(lab, playbooks, use_cache=True):
         # --become, because the playbooks of the single components do not ask for root themselves.
         arguments = ["--become", "-e", "@../playbooks/wazuh-4-vars.yml",
                      *(f"playbooks/{name}" for name in PLAYBOOKS_4[lab["topology"]]),
-                     "../playbooks/wazuh-4-passwords.yml"]
+                     "../playbooks/wazuh-4-passwords.yml",
+                     *(["../playbooks/wazuh-4-agent.yml"] if agent_machine(lab) else [])]
     elif files:
         write_text(playbooks / URLS_FILE, local_urls(listing, files, folder))
         arguments = [f"wazuh-{lab['topology']}.yml", "-e", "source=custom"]
@@ -621,6 +638,9 @@ def install_wazuh(lab, playbooks, use_cache=True):
     step("Installing Wazuh")
     try:
         ansible(lab, *arguments)
+        if agent_machine(lab) and not old:  # the 4.x one runs with the playbooks above
+            step("Installing the Wazuh agent")
+            ansible(lab, "wazuh-agent.yml", *arguments[1:])
     finally:
         fetch_state(lab, playbooks)
     ssh(lab, machine, f"rm -rf {WORK}")
@@ -743,7 +763,21 @@ def verify_lab(lab):
         state = json.loads(body).get("status", {}).get("overall", {}).get("state")
     results.append(("dashboard", state == "green", f"status {state}" if state
                     else describe(code, body)))
+
+    if agent := agent_machine(lab):
+        # What the 5.x playbook checks too: an agent that the manager refused keeps no key.
+        reply = ssh(lab, agent, "systemctl is-active wazuh-agent; sudo test -s "
+                    "/var/ossec/etc/client.keys && echo enrolled", check=False, capture=True)
+        results.append(("agent", *agent_state(reply.stdout.decode(errors="replace"))))
     return results
+
+
+def agent_state(text):
+    """(passed, detail) from the state of the agent service and whether it has a key."""
+    service, *enrolled = text.split() or [None]
+    if service != "active":
+        return False, f"service {service}" if service else "the machine does not answer"
+    return bool(enrolled), "enrolled" if enrolled else "running, but not enrolled in the manager"
 
 
 def describe(code, body):
@@ -809,7 +843,7 @@ def cmd_up(args):
         require_host(lab["provider"])
         if any(v is not None for v in (args.topology, args.subnet, args.box, args.ref,
                                          args.wazuh, args.provider)) \
-                or args.memory:
+                or args.memory or args.agent:
             raise LabError(f"The lab '{args.name}' already exists, so its settings cannot change. "
                            "Run 'up' without options to resume it, or destroy it first")
         if lab.get("deployed") and not args.redeploy:
@@ -822,7 +856,7 @@ def cmd_up(args):
         ref = args.ref or (resolve_version(args.wazuh) if args.wazuh else DEFAULT_REF)
         lab = build_lab(args.name, args.topology or "aio",
                         pick_subnet(args.subnet, all_labs(), host_networks(provider), provider),
-                        args.box or DEFAULT_BOX, ref, args.memory, provider)
+                        args.box or DEFAULT_BOX, ref, args.memory, provider, args.agent)
         check_memory(lab, args.force, states={})  # before anything of the lab exists
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         shutil.copy(REPO / "templates/Vagrantfile", base / "Vagrantfile")
@@ -923,7 +957,10 @@ def cmd_credentials(args):
 
 def cmd_ssh(args):
     lab = load_lab(args.name)
-    machine = args.machine or lab["machines"][0]["name"]
+    names = [m["name"] for m in lab["machines"]]
+    machine = args.machine or names[0]
+    if machine not in names:
+        raise LabError(f"'{machine}' is not a machine of '{lab['name']}' ({', '.join(names)})")
     return vagrant(lab, "ssh", machine, check=False)
 
 
@@ -985,6 +1022,9 @@ def build_parser():
     up.add_argument("-t", "--topology", choices=TOPOLOGIES, help="default: aio. " + "; ".join(
         f"{name}: {t['description']}" for name, t in TOPOLOGIES.items()))
     up.add_argument("--provider", **provider)
+    up.add_argument("--agent", action="store_true",
+                    help="add the machine 'agent', with a Wazuh agent enrolled in the lab's manager "
+                         f"({AGENT['cpus']} CPU, {AGENT['memory_mb']} MB)")
     up.add_argument("--memory", type=memory_override, action="append", default=[],
                     metavar="[MACHINE=]MB", help="memory of every machine, or of one (repeatable)")
     up.add_argument("--subnet", type=subnet_argument,

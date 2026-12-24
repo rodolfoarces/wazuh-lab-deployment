@@ -17,6 +17,9 @@ The default topology is `aio`. Use `distributed` when a lab needs the manager on
 | `distributed` | `manager`: manager | 2 CPUs, 4 GB |
 | | `indexer-dashboard`: indexer and dashboard | 4 CPUs, 8 GB |
 
+With `--agent`, either topology gets one more machine, `agent`, with a Wazuh agent enrolled in the lab's manager
+(1 CPU, 1 GB).
+
 The machines run Ubuntu 24.04.
 
 ## Quickstart
@@ -95,11 +98,48 @@ Windows support is new: its unit tests passed on Windows, but no lab has been de
 ```
 
 This creates the all-in-one lab `demo`, installs Wazuh, and checks that every component answers. If it stops partway,
-run the same command to resume it. For two machines:
+run the same command to resume it.
+
+A lab name has up to 30 lower case letters, digits and hyphens, and does not start or end with a hyphen: `demo` and
+`wazuh-5-test` are valid, `My Lab` is not.
+
+For two machines:
 
 ```bash
 ./wazuh-lab up demo2 --topology distributed
 ```
+
+### Linux agent
+
+`--agent` adds the machine `agent` to a new lab, installs the Wazuh agent on it and enrolls it in the lab's manager:
+
+```bash
+./wazuh-lab up demo3 --topology distributed --agent
+```
+
+It works with both topologies and with 4.x and 5.x. `status` then also checks that the agent runs and is enrolled.
+A lab that already exists cannot get an agent: create another lab with `--agent`.
+
+### Connecting to the machines
+
+`ssh` opens a shell on a machine of the lab, as the user `vagrant`, who can use `sudo` without a password. An
+all-in-one lab has one machine, so its name is enough:
+
+```bash
+./wazuh-lab ssh demo
+```
+
+A distributed lab has a machine for each role, so name the one you want. The indexer shares its machine with the
+dashboard:
+
+| To reach | Command |
+|---|---|
+| The manager | `./wazuh-lab ssh demo3 manager` |
+| The indexer and the dashboard | `./wazuh-lab ssh demo3 indexer-dashboard` |
+| The agent, in a lab created with `--agent` | `./wazuh-lab ssh demo3 agent` |
+
+Without a machine name, `ssh` opens the first one: `manager` in a distributed lab. In an all-in-one lab with an agent,
+the machines are `wazuh` and `agent`. `./wazuh-lab status demo3` lists the machines of a lab and their addresses.
 
 ### Wazuh version
 
@@ -163,6 +203,7 @@ undo changes made to the Wazuh configuration.
 
 Options of `up` for a new lab:
 
+- `--agent` adds a machine with a Wazuh agent (see [Linux agent](#linux-agent)).
 - `--memory 6144` sets the memory of every machine, and `--memory manager=2048` that of one.
 - `--subnet 10.80.0.0/24` replaces the subnet chosen for the lab: a free `10.77.x.0/24`, or on VirtualBox
   one from `192.168.56.0/24` to `192.168.63.0/24`. VirtualBox on Linux allows no others by default.
@@ -197,6 +238,10 @@ Labs run the playbooks of wazuh-ansible as they are:
 |---|---|---|
 | 5.x | `wazuh-aio.yml` | `wazuh-distributed.yml` |
 | 4.x | `wazuh-single.yml` | `wazuh-indexer.yml`, `wazuh-manager-oss.yml` and `wazuh-dashboard.yml` |
+
+The agent of a 5.x lab comes from `wazuh-agent.yml`, which creates an enrollment token on the manager. The agent
+playbook of 4.x is an example to fill in, so a 4.x lab applies its role with
+[playbooks/wazuh-4-agent.yml](playbooks/wazuh-4-agent.yml), and the agent enrolls by itself.
 
 The 5.x playbooks generate their own passwords. The 4.x ones use well-known defaults, so for 4.x this tool:
 

@@ -12,7 +12,7 @@ lab. [README.md](README.md) is the user documentation: read it for the commands,
 | `wazuh-lab.cmd` | Windows launcher for the script |
 | `templates/Vagrantfile` | Copied into each lab. It reads the machines from the lab's `lab.json` |
 | `playbooks/setup.sh` | Installs Ansible in a virtual environment on the lab machine that runs the playbooks |
-| `playbooks/wazuh-4-*.yml` | Variables and password changes that only 4.x labs need |
+| `playbooks/wazuh-4-*.yml` | Variables, password changes and the agent playbook that only 4.x labs need |
 | `tests/test_wazuh_lab.py` | Unit tests. They load the script as a module and need no virtual machine |
 
 Labs live outside the repository, in `~/.local/share/wazuh-lab/` (or `$WAZUH_LAB_HOME`): `labs/NAME/` holds
@@ -49,7 +49,8 @@ installed as the user, not with `sudo`.
 ./wazuh-lab credentials NAME              # prints passwords: do not paste them into commits, issues or chats
 ```
 
-Inside a machine, the services are `wazuh-indexer`, `wazuh-manager` and `wazuh-dashboard`:
+Inside a machine, the services are `wazuh-indexer`, `wazuh-manager` and `wazuh-dashboard`, and `wazuh-agent` on
+the machine `agent` of a lab created with `--agent`:
 
 ```bash
 systemctl status wazuh-indexer wazuh-manager wazuh-dashboard

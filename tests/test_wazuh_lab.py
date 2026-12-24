@@ -19,14 +19,16 @@ spec.loader.exec_module(wl)
 NET = ipaddress.ip_network("10.77.1.0/24")
 
 
-def lab(topology, memory=(), ref="v5.0.0"):
-    return wl.build_lab("demo", topology, NET, "box", ref, memory)
+def lab(topology, memory=(), ref="v5.0.0", agent=False):
+    return wl.build_lab("demo", topology, NET, "box", ref, memory, agent=agent)
 
 
 class LabTest(unittest.TestCase):
     def test_aio_runs_every_component_on_one_machine(self):
-        ips = {wl.component_ip(lab("aio"), c) for c in wl.COMPONENT_GROUPS}
-        self.assertEqual(ips, {"10.77.1.10"})
+        demo = lab("aio")
+        self.assertEqual(wl.lab_components(demo), ["indexer", "manager", "dashboard"])
+        self.assertEqual({wl.component_ip(demo, c) for c in wl.lab_components(demo)},
+                         {"10.77.1.10"})
 
     def test_distributed_puts_indexer_and_dashboard_together(self):
         demo = lab("distributed")
@@ -50,6 +52,65 @@ class LabTest(unittest.TestCase):
         self.assertEqual(wl.component_ip(demo, "manager"), "10.77.1.10")
         self.assertEqual(wl.component_ip(demo, "indexer"), "10.77.1.11")
         self.assertEqual(wl.component_ip(demo, "dashboard"), "10.77.1.11")
+
+    def test_agent_is_one_more_machine(self):
+        for ref in ("v5.0.0", "v4.14.12"):
+            for topology, ip in (("aio", "10.77.1.11"), ("distributed", "10.77.1.12")):
+                plain, demo = lab(topology, ref=ref), lab(topology, ref=ref, agent=True)
+                self.assertEqual(demo["machines"][:-1], plain["machines"])
+                self.assertEqual(demo["machines"][-1], {**wl.AGENT, "ip": ip,
+                                                        "hosts": [["agents", "agent"]]})
+                self.assertEqual(wl.lab_components(demo)[-1], "agent")
+                self.assertEqual(wl.controller(demo), wl.controller(plain))
+                self.assertIn(f"[agents]\nagent ansible_host={ip} private_ip={ip} "
+                              "ansible_ssh_private_key_file=/home/vagrant/wazuh-lab/keys/agent\n",
+                              wl.render_inventory(demo))
+                self.assertNotIn("agent", wl.render_inventory(plain))
+                self.assertIsNone(wl.agent_machine(plain))
+        self.assertEqual(len(wl.TOPOLOGIES["aio"]["machines"]), 1)
+        demo = lab("aio", [("agent", 2048)], agent=True)
+        self.assertEqual([m["memory_mb"] for m in demo["machines"]], [8192, 2048])
+        self.assertEqual(wl.AGENT["memory_mb"], 1024)
+        with self.assertRaises(wl.LabError):
+            lab("aio", [("agent", 2048)])
+
+    def test_agent_playbooks(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "ansible") as ansible, \
+                mock.patch.object(wl, "ssh"), mock.patch.object(wl, "fetch_state"), \
+                mock.patch.object(wl, "pack"), mock.patch("builtins.print"):
+            demo = lab("distributed", agent=True)
+            wl.install_wazuh(demo, Path(folder), use_cache=False)
+            self.assertEqual(ansible.call_args_list, [mock.call(demo, "wazuh-distributed.yml"),
+                                                      mock.call(demo, "wazuh-agent.yml")])
+            ansible.reset_mock()
+            old = lab("aio", ref="v4.14.12", agent=True)
+            wl.install_wazuh(old, Path(folder), use_cache=False)
+            [call] = ansible.call_args_list
+            self.assertEqual(call.args[-2:], ("../playbooks/wazuh-4-passwords.yml",
+                                              "../playbooks/wazuh-4-agent.yml"))
+            ansible.reset_mock()
+            wl.install_wazuh(lab("aio", ref="v4.14.12"), Path(folder), use_cache=False)
+            self.assertNotIn("../playbooks/wazuh-4-agent.yml", ansible.call_args.args)
+
+    def test_agent_state(self):
+        self.assertEqual(wl.agent_state("active\nenrolled\n"), (True, "enrolled"))
+        self.assertEqual(wl.agent_state("active\n"),
+                         (False, "running, but not enrolled in the manager"))
+        self.assertEqual(wl.agent_state("inactive\nenrolled\n"), (False, "service inactive"))
+        self.assertEqual(wl.agent_state(""), (False, "the machine does not answer"))
+
+    def test_ssh_names_the_machines(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "vagrant", return_value=0) as vagrant, \
+                mock.patch("sys.stderr") as stderr:
+            (Path(folder) / "demo").mkdir()
+            demo = lab("distributed", agent=True)
+            wl.save_lab(demo)
+            self.assertEqual(wl.main(["ssh", "demo", "agent"]), 0)
+            vagrant.assert_called_once_with(demo, "ssh", "agent", check=False)
+            self.assertEqual(wl.main(["ssh", "demo", "indexer"]), 1)
+            self.assertIn("(manager, indexer-dashboard, agent)",
+                          "".join(c.args[0] for c in stderr.write.call_args_list))
 
     def test_latest_tag(self):
         tags = ["v4.9.2", "v4.14.9", "v4.14.12", "v4.14.13-rc1", "v5.0.0", "v5.1.0-beta1"]
@@ -100,6 +161,10 @@ class LabTest(unittest.TestCase):
                              {"wazuh": ["i", "m", "f", "d"]})
             self.assertEqual(wl.packages_by_machine(lab("distributed", ref=ref), files),
                              {"manager": ["m", "f"], "indexer-dashboard": ["i", "d"]})
+            self.assertEqual(wl.packages_by_machine(lab("distributed", ref=ref, agent=True),
+                                                    {**files, "agent": ["a"]}),
+                             {"manager": ["m", "f"], "indexer-dashboard": ["i", "d"],
+                              "agent": ["a"]})
 
     def test_ansible_runs_on_the_manager(self):
         for ref in ("v5.0.0", "v4.14.12"):
