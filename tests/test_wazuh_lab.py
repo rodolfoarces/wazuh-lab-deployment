@@ -2,6 +2,8 @@ import hashlib
 import importlib.util
 import io
 import ipaddress
+import os
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -411,6 +413,41 @@ class LabTest(unittest.TestCase):
                     "systemproperties": properties, "vms": vms}[command[-1]]):
             self.assertIn('VBoxManage unregistervm "wazuh-lab-demo-wazuh" --delete',
                           "\n".join(wl.virtualbox_cleanup(demo)))
+
+    def test_log_gets_what_the_command_and_its_programs_print(self):
+        # In another process: the log takes over its output, which here is that of the tests.
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "up.log"
+            program = (
+                "import subprocess, sys\n"
+                "from importlib.machinery import SourceFileLoader\n"
+                f"wl = SourceFileLoader('wazuh_lab', {SCRIPT!r}).load_module()\n"
+                f"with wl.logged({str(log)!r}, 'title'):\n"
+                "    print('from the command')\n"
+                "    subprocess.run([sys.executable, '-u', '-c', 'import sys; print(1); "
+                "print(2, file=sys.stderr)'])\n"
+                "    print('an error', file=sys.stderr)\n"
+                "print('after')\n")
+            for _ in range(2):  # the second run adds to the file
+                run = subprocess.run([sys.executable, "-B", "-c", program], capture_output=True,
+                                     text=True)
+                self.assertEqual(run.stderr, "")
+            printed = "from the command\n1\n2\nan error\n"
+            self.assertEqual(run.stdout, printed + "after\n")
+            first, second = log.read_text().split("====")[1:]
+            self.assertEqual(first.split("\n", 1)[1], printed)
+            self.assertEqual(second.split("\n", 1)[1], printed)
+            self.assertIn("title", second)
+
+            # A command that fails before it creates anything, whatever this host has.
+            run = subprocess.run(
+                [sys.executable, "-B", SCRIPT, "up", "demo", "--memory", "none=2048", "--log",
+                 str(log)], capture_output=True, text=True,
+                env={**os.environ, "WAZUH_LAB_HOME": folder})
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("wazuh-lab: ", run.stdout)
+            self.assertTrue(log.read_text().endswith("wazuh-lab up demo\n" + run.stdout))
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ["up.log"])
 
     def test_describe_state(self):
         demo = lab("distributed")

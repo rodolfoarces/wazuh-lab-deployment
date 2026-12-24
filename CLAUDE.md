@@ -77,6 +77,9 @@ When the machines do not start on VirtualBox, the error ends with what `cleanup_
 `VBoxManage list vms`, `list hdds` and `list hostonlyifs` show what exists, and the machines are named
 `wazuh-lab-NAME-MACHINE` there too.
 
+`up` and `start` keep no log unless they run with `--log FILE`. Ask for it when a deployment has to be diagnosed
+afterwards.
+
 A deployment that fails leaves Ansible and the playbooks on the controller machine, in `/home/vagrant/wazuh-lab`,
 and `./wazuh-lab up NAME` resumes it. Read the Ansible output before retrying: the failing task is usually the answer.
 

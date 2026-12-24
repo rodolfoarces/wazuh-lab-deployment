@@ -104,6 +104,15 @@ A start that failed can leave machines half made. On libvirt, `up` removes them 
 VirtualBox, when the machines do not start, `up` and `start` print what they found left behind and the `VBoxManage`
 commands that remove it.
 
+`--log FILE` also writes what `up` or `start` print to a file, with the output of Vagrant and Ansible and the error
+that ended the command, if any. It adds to the file, so one file keeps every attempt of a deployment:
+
+```bash
+./wazuh-lab up demo --log demo.log
+```
+
+With `--log`, Ansible prints without colors.
+
 A lab name has up to 30 lower case letters, digits and hyphens, and does not start or end with a hyphen: `demo` and
 `wazuh-5-test` are valid, `My Lab` is not.
 
@@ -256,6 +265,7 @@ Options of `up` for a new lab:
 - `--box NAME` selects another Vagrant box. It needs a version for the provider.
 
 `up` and `start` refuse to run when the host does not have enough free memory. `--force` skips that check.
+`--log FILE` saves their output.
 
 The labs are reachable only from this host, unless they were created with `--expose`. The browser warns about the
 dashboard certificate because the lab's own CA signs it.
