@@ -776,7 +776,7 @@ def doctor_checks(provider):
     if provider == "libvirt":
         plugins = runs("vagrant", "plugin", "list")
         yield ("vagrant-libvirt", ok(plugins) and "vagrant-libvirt" in plugins.stdout,
-               "install libvirt-dev and ruby-dev, then: vagrant plugin install vagrant-libvirt")
+               "install it as https://vagrant-libvirt.github.io/vagrant-libvirt/installation.html says")
     yield ("ssh", shutil.which("ssh") is not None,
            "add the optional feature 'OpenSSH Client' in the Windows settings" if WINDOWS else
            "install an OpenSSH client")

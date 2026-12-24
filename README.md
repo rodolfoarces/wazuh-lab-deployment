@@ -63,18 +63,9 @@ deletes it.
 ### Linux
 
 - KVM and libvirt, with your user in the `kvm` and `libvirt` groups
-- [Vagrant](https://developer.hashicorp.com/vagrant/install) with the `vagrant-libvirt` plugin
+- [Vagrant](https://developer.hashicorp.com/vagrant/install), installed from HashiCorp's repository
+- The [`vagrant-libvirt`](https://vagrant-libvirt.github.io/vagrant-libvirt/installation.html) plugin
 - Python 3.12 or later, and an SSH client
-
-On Ubuntu, once Vagrant is installed from HashiCorp's repository:
-
-```bash
-sudo apt install libvirt-daemon-system libvirt-dev ruby-dev build-essential
-```
-
-```bash
-vagrant plugin install vagrant-libvirt
-```
 
 [VirtualBox](https://www.virtualbox.org/wiki/Linux_Downloads) can replace KVM, libvirt and the plugin. Labs use it
 when libvirt is not installed, or with `up NAME --provider virtualbox`. It cannot run machines while KVM is
