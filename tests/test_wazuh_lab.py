@@ -361,6 +361,57 @@ class LabTest(unittest.TestCase):
             wl.main(["up", "demo", "--redeploy"])
             self.assertEqual(install.call_count, 2)
 
+    def test_resuming_removes_what_a_failed_start_left(self):
+        states = {"wazuh": "not_created", "agent": "not_created"}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "require_host"), mock.patch("builtins.print"), \
+                mock.patch.object(wl, "host_networks", return_value=[]), \
+                mock.patch.object(wl, "check_memory"), mock.patch.object(wl, "fetch_ansible"), \
+                mock.patch.object(wl, "machine_states", side_effect=lambda lab: dict(states)), \
+                mock.patch.object(wl, "print_access"), mock.patch("sys.stderr"), \
+                mock.patch.object(wl, "print_verification", return_value=0), \
+                mock.patch.object(wl, "install_wazuh"), \
+                mock.patch.object(wl, "vagrant", side_effect=wl.LabError("no")) as vagrant:
+            (Path(folder) / "demo/wazuh-ansible").mkdir(parents=True)
+            self.assertEqual(wl.main(["up", "demo", "--agent"]), 1)  # a new lab has nothing to remove
+            self.assertEqual([c.args[1:] for c in vagrant.call_args_list], [("up",)])
+            vagrant.reset_mock(side_effect=True)
+            states["wazuh"] = "running"  # what exists is left alone
+            self.assertEqual(wl.main(["up", "demo"]), 0)
+            self.assertEqual([(c.args[1:], c.kwargs) for c in vagrant.call_args_list], [
+                (("destroy", "--force", "agent"), {"check": False, "quiet": True}),
+                (("up",), {})])
+
+    def test_virtualbox_failures_say_what_to_clean(self):
+        demo = wl.build_lab("demo", "aio", NET, "box", "v5.0.0", provider="virtualbox", agent=True)
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "wazuh-lab-demo-agent").mkdir()
+            (Path(folder) / "wazuh-lab-demo-wazuh").mkdir()
+            text = "\n".join(wl.cleanup_hints(demo, {"agent": "not_created"}, ["wazuh-lab-demo-wazuh"],
+                                              Path(folder), kvm=True))
+            self.assertIn('VBoxManage unregistervm "wazuh-lab-demo-wazuh" --delete', text)
+            self.assertIn(f"The folder {Path(folder) / 'wazuh-lab-demo-agent'} is left", text)
+            self.assertIn("KVM is running machines", text)
+            self.assertIn("wazuh-lab destroy demo", text)
+            text = "\n".join(wl.cleanup_hints(demo, {"wazuh": "running", "agent": "poweroff"},
+                                              ["wazuh-lab-demo-wazuh"], Path(folder), kvm=False))
+            for absent in ("unregistervm", "is left", "KVM"):  # Vagrant manages both machines
+                self.assertNotIn(absent, text)
+        failure = mock.patch.object(wl, "vagrant", side_effect=wl.LabError("vagrant up failed"))
+        with failure, mock.patch.object(wl, "virtualbox_cleanup", return_value=["hints"]):
+            with self.assertRaisesRegex(wl.LabError, "vagrant up failed\nhints"):
+                wl.start_machines(demo)
+            with self.assertRaisesRegex(wl.LabError, "^vagrant up failed$"):
+                wl.start_machines(lab("aio"))  # libvirt
+        vms = '"wazuh-lab-demo-wazuh" {0b3c}\n"Other" {11aa}\n'
+        properties = "API version: 7_1\nDefault machine folder:          /home/u/VirtualBox VMs\n"
+        with mock.patch.object(wl, "machine_states", side_effect=wl.LabError("no")), \
+                mock.patch.object(wl, "running_machines", return_value=[]), \
+                mock.patch.object(wl, "output", side_effect=lambda command: {
+                    "systemproperties": properties, "vms": vms}[command[-1]]):
+            self.assertIn('VBoxManage unregistervm "wazuh-lab-demo-wazuh" --delete',
+                          "\n".join(wl.virtualbox_cleanup(demo)))
+
     def test_describe_state(self):
         demo = lab("distributed")
         names = ["wazuh-lab-demo-manager", "wazuh-lab-demo-indexer-dashboard"]

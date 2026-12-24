@@ -73,6 +73,10 @@ A lab created with `--expose` has its ports in `forwarded_ports` of `lab.json`. 
 process that Vagrant starts with the machine, with its log in the lab's `.vagrant/machines/MACHINE/libvirt/logs/`; on
 VirtualBox it is a NAT rule of the machine. `ss -ltn` shows what listens on this host.
 
+When the machines do not start on VirtualBox, the error ends with what `cleanup_hints` found. The same by hand:
+`VBoxManage list vms`, `list hdds` and `list hostonlyifs` show what exists, and the machines are named
+`wazuh-lab-NAME-MACHINE` there too.
+
 A deployment that fails leaves Ansible and the playbooks on the controller machine, in `/home/vagrant/wazuh-lab`,
 and `./wazuh-lab up NAME` resumes it. Read the Ansible output before retrying: the failing task is usually the answer.
 

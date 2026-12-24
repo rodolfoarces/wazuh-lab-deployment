@@ -100,6 +100,10 @@ Windows support is new: its unit tests passed on Windows, but no lab has been de
 This creates the all-in-one lab `demo`, installs Wazuh, and checks that every component answers. If it stops partway,
 run the same command to resume it.
 
+A start that failed can leave machines half made. On libvirt, `up` removes them before it tries again. On
+VirtualBox, when the machines do not start, `up` and `start` print what they found left behind and the `VBoxManage`
+commands that remove it.
+
 A lab name has up to 30 lower case letters, digits and hyphens, and does not start or end with a hyphen: `demo` and
 `wazuh-5-test` are valid, `My Lab` is not.
 

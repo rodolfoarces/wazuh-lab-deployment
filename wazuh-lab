@@ -558,13 +558,25 @@ def step(text):
     print(f"\n==> {text}", flush=True)
 
 
-def vagrant(lab, *args, check=True):
+def vagrant(lab, *args, check=True, quiet=False):
     env = {**os.environ, "VAGRANT_CWD": str(lab_dir(lab["name"])),
            "VAGRANT_DEFAULT_PROVIDER": lab["provider"]}
-    code = subprocess.run(["vagrant", *args], env=env).returncode
+    silence = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} if quiet else {}
+    code = subprocess.run(["vagrant", *args], env=env, **silence).returncode
     if check and code:
         raise LabError(f"vagrant {args[0]} failed (exit code {code})")
     return code
+
+
+def remove_leftovers(lab, states):
+    """Remove what a start that failed left of the machines it did not create.
+
+    libvirt keeps their disks, and Vagrant then refuses to create them. Destroying a machine that
+    does not exist removes its disk, and nothing else.
+    """
+    missing = [m["name"] for m in lab["machines"] if states.get(m["name"]) == "not_created"]
+    if missing:
+        vagrant(lab, "destroy", "--force", *missing, check=False, quiet=True)
 
 
 def ssh(lab, machine, command, stdin=None, terminal=False, check=True, capture=False):
@@ -786,6 +798,64 @@ def running_machines(provider):
     return re.findall(r'^"(.+)" \{', output([vboxmanage(), "list", "runningvms"]), re.M)
 
 
+def start_machines(lab, *options):
+    try:
+        vagrant(lab, "up", *options)
+    except LabError as error:
+        if lab["provider"] != "virtualbox":
+            raise
+        raise LabError("\n".join([str(error), *virtualbox_cleanup(lab)]))
+
+
+def virtualbox_cleanup(lab):
+    """What to look at and remove after VirtualBox failed to start the machines of a lab."""
+    def listing(*arguments):
+        try:
+            return output([vboxmanage(), "list", *arguments])
+        except LabError:
+            return ""
+
+    try:
+        states = machine_states(lab)
+    except LabError:
+        states = {}
+    folder = re.search(r"^Default machine folder: +(.+)$", listing("systemproperties"), re.M)
+    kvm = False
+    if not WINDOWS and shutil.which("virsh"):
+        try:
+            kvm = bool(running_machines("libvirt"))
+        except LabError:
+            pass
+    return cleanup_hints(lab, states, re.findall(r'^"(.+)" \{', listing("vms"), re.M),
+                         folder and Path(folder.group(1).strip()), kvm)
+
+
+def cleanup_hints(lab, states, registered, folder, kvm):
+    """The lines to print. `registered` are the machines that VirtualBox knows, and `folder` is
+    where it keeps them."""
+    lines = ["", "What can be left behind on VirtualBox, and how to remove it:"]
+    if kvm:
+        lines.append("  - KVM is running machines, and VirtualBox cannot start any while they run. "
+                     "See them with: virsh -c qemu:///system list")
+    for machine in lab["machines"]:
+        name = f"wazuh-lab-{lab['name']}-{machine['name']}"
+        if states.get(machine["name"], "not_created") != "not_created":
+            continue  # Vagrant has it, and 'up' or 'destroy' take care of it
+        if name in registered:
+            lines.append(f"  - VirtualBox has the machine {name}, which Vagrant did not finish. "
+                         f'Remove it with: VBoxManage unregistervm "{name}" --delete')
+        elif folder and (folder / name).is_dir():
+            lines.append(f"  - The folder {folder / name} is left from a machine that does not "
+                         "exist. Delete it")
+    return lines + [
+        "  - Disks that no machine uses: VBoxManage list hdds. Remove one with: "
+        "VBoxManage closemedium disk UUID --delete",
+        "  - Networks of deleted labs: VBoxManage list hostonlyifs. Remove one with: "
+        "VBoxManage hostonlyif remove NAME",
+        f"  - To start over: wazuh-lab destroy {lab['name']}, and then the same 'up' command",
+        f"Then run it again: wazuh-lab up {lab['name']}"]
+
+
 def check_memory(lab, force, states):
     needed = sum(m["memory_mb"] for m in lab["machines"] if states.get(m["name"]) != "running")
     free = free_memory_mb(lab["provider"])
@@ -920,7 +990,8 @@ def cmd_doctor(args):
 
 def cmd_up(args):
     base = lab_dir(args.name)
-    if (base / "lab.json").is_file():
+    resumed = (base / "lab.json").is_file()
+    if resumed:
         lab = load_lab(args.name)
         require_host(lab["provider"])
         if any(v is not None for v in (args.topology, args.subnet, args.box, args.ref,
@@ -953,9 +1024,12 @@ def cmd_up(args):
         fetch_ansible(lab["ansible_ref"], playbooks)
         (playbooks / "deployment-config-files").mkdir(mode=0o700, exist_ok=True)
 
-    check_memory(lab, args.force, machine_states(lab))
+    states = machine_states(lab)
+    check_memory(lab, args.force, states)
+    if resumed:
+        remove_leftovers(lab, states)
     step(f"Starting {len(lab['machines'])} machine(s)")
-    vagrant(lab, "up")
+    start_machines(lab)
 
     try:
         install_wazuh(lab, playbooks, use_cache=not args.no_cache)
@@ -1061,7 +1135,7 @@ def cmd_stop(args):
 def cmd_start(args):
     lab = load_lab(args.name)
     check_memory(lab, args.force, machine_states(lab))
-    vagrant(lab, "up", "--no-provision")
+    start_machines(lab, "--no-provision")
     step("Checking Wazuh")
     return print_verification(lab, wait=300)
 
