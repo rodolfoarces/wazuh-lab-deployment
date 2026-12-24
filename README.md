@@ -4,6 +4,11 @@
 KVM/libvirt or VirtualBox, and [wazuh-ansible](https://github.com/wazuh/wazuh-ansible) installs Wazuh on them.
 Ansible runs inside the lab, so this host does not need it.
 
+> [!WARNING]
+> These labs are for educational and testing purposes only. They are not production-ready deployments: do not use
+> them to protect real systems or to hold real data. For production, follow the
+> [Wazuh documentation](https://documentation.wazuh.com/).
+
 The default topology is `aio`. Use `distributed` when a lab needs the manager on its own machine.
 
 | Topology | Machines | Default size |
