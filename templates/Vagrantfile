@@ -34,6 +34,8 @@ Vagrant.configure("2") do |config|
         libvirt.cpus = machine["cpus"]
         libvirt.memory = machine["memory_mb"]
         libvirt.machine_virtual_size = machine["disk_gb"]
+        # The plugin asks for cirrus, which the QEMU of RHEL 10 and its derivatives does not have.
+        libvirt.video_type = "virtio"
       end
 
       node.vm.provider "virtualbox" do |virtualbox, override|
