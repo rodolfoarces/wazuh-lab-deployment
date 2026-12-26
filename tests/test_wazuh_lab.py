@@ -419,9 +419,12 @@ class LabTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             log = Path(folder) / "up.log"
             program = (
-                "import subprocess, sys\n"
+                "import importlib.util, subprocess, sys\n"
                 "from importlib.machinery import SourceFileLoader\n"
-                f"wl = SourceFileLoader('wazuh_lab', {SCRIPT!r}).load_module()\n"
+                f"loader = SourceFileLoader('wazuh_lab', {SCRIPT!r})\n"
+                "wl = importlib.util.module_from_spec(\n"
+                "    importlib.util.spec_from_loader('wazuh_lab', loader))\n"
+                "loader.exec_module(wl)\n"
                 f"with wl.logged({str(log)!r}, 'title'):\n"
                 "    print('from the command')\n"
                 "    subprocess.run([sys.executable, '-u', '-c', 'import sys; print(1); "
