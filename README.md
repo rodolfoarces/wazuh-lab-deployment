@@ -1,8 +1,8 @@
 # wazuh-lab-deployment
 
 `wazuh-lab` deploys Wazuh 5.x and 4.x lab environments on local virtual machines. Vagrant creates the machines, on
-KVM/libvirt or VirtualBox, and [wazuh-ansible](https://github.com/wazuh/wazuh-ansible) installs Wazuh on them.
-Ansible runs inside the lab, so this host does not need it.
+KVM/libvirt, VirtualBox or VMware Workstation, and [wazuh-ansible](https://github.com/wazuh/wazuh-ansible) installs
+Wazuh on them. Ansible runs inside the lab, so this host does not need it.
 
 > [!WARNING]
 > These labs are for educational and testing purposes only. They are not production-ready deployments: do not use
@@ -95,6 +95,30 @@ again.
 
 Windows support is new: only an `aio` lab of 5.0 has been deployed from a Windows host.
 
+### VMware Workstation
+
+[VMware Workstation](https://www.vmware.com/products/desktop-hypervisor/workstation-and-fusion) can replace VirtualBox,
+or KVM and libvirt. It also needs the Vagrant VMware Utility and the `vagrant-vmware-desktop` plugin: see
+[their installation](https://developer.hashicorp.com/vagrant/docs/providers/vmware/installation). Labs use it when
+neither libvirt nor VirtualBox is installed, or with `up NAME --provider vmware_desktop`.
+
+> [!NOTE]
+> VMware support is experimental: only an `aio` lab of 5.0 and a distributed lab of 4.14 have been deployed,
+> from Windows with Workstation 26. `--agent`, `--expose` and VMware on Linux have not been tried.
+
+- On Windows, the utility may not find Workstation 26, and its installer then refuses to run. See
+  [this issue](https://github.com/hashicorp/vagrant-vmware-desktop/issues/177).
+- With Workstation 26, Vagrant could not create the network of a lab. Use one that VMware already has, such as its
+  VMnet1: `ipconfig` shows its address, and `--subnet` takes its subnet, such as `--subnet 192.168.105.0/24`. Each lab
+  needs its own.
+- The machines use the box `bento/ubuntu-24.04`, because the one of the other providers has no version for VMware.
+  It leaves half of its 64 GB disk unassigned, so the first start adds that to the system's filesystem: a 4.x manager
+  uses almost 30 GB while it prepares its vulnerability database.
+- VMware keeps the network of a deleted lab, and the next lab uses it again. The Virtual Network Editor of VMware
+  removes it.
+- With `--expose`, a distributed lab does not publish the indexer API: VMware cannot forward to the only address where
+  that indexer listens.
+
 ## Use
 
 ```bash
@@ -171,7 +195,7 @@ of this host:
 |---|---|
 | 8443 | The dashboard: `https://THIS-HOST:8443` |
 | 55000 | The manager API |
-| 9200 | The indexer API |
+| 9200 | The indexer API (not in a distributed lab on VMware) |
 | 1514 and 1515 | The manager ports for agents |
 | 1517 | In a 5.x lab, one more manager port for agents |
 
@@ -264,7 +288,7 @@ Options of `up` for a new lab:
 - `--memory 6144` sets the memory of every machine, and `--memory manager=2048` that of one.
 - `--subnet 10.80.0.0/24` replaces the subnet chosen for the lab: a free `10.77.x.0/24`, or on VirtualBox
   one from `192.168.56.0/24` to `192.168.63.0/24`. VirtualBox on Linux allows no others by default.
-- `--provider virtualbox` or `--provider libvirt` selects what runs the machines.
+- `--provider` selects what runs the machines: `libvirt`, `virtualbox` or `vmware_desktop`.
 - `--ref BRANCH` uses a wazuh-ansible branch or tag instead of a released version.
 - `--box NAME` selects another Vagrant box. It needs a version for the provider.
 

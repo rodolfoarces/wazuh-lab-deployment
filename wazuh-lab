@@ -39,18 +39,24 @@ LABS = HOME / "labs"
 CACHE = HOME / "cache"
 WORK = "/home/vagrant/wazuh-lab"  # on the machine that runs Ansible, during a deployment
 
-DEFAULT_BOX = "cloud-image/ubuntu-24.04"
 DEFAULT_REF = "v5.0.0"
 ANSIBLE_URL = "https://github.com/wazuh/wazuh-ansible"
 PACKAGES_URL = "https://packages.wazuh.com"
 URLS_FILE = "roles/vars/artifact_urls.yaml"  # in wazuh-ansible 5.x
-PROVIDERS = ("libvirt", "virtualbox")
+PROVIDERS = ("libvirt", "virtualbox", "vmware_desktop")  # the names that Vagrant gives them
+DEFAULT_BOXES = {
+    "libvirt": "cloud-image/ubuntu-24.04",
+    "virtualbox": "cloud-image/ubuntu-24.04",
+    "vmware_desktop": "bento/ubuntu-24.04",  # the other one has no version for VMware
+}
+VMWARE_UTILITY_PORT = 9922  # of the service that the VMware plugin of Vagrant needs
 # VirtualBox on Linux accepts only 192.168.56.0/21 for these networks. The first /24 of it is what
 # VirtualBox uses by default, so it comes last.
 SUBNETS = {
     "libvirt": [ipaddress.ip_network(f"10.77.{n}.0/24") for n in range(1, 255)],
     "virtualbox": [ipaddress.ip_network(f"192.168.{n}.0/24") for n in (*range(57, 64), 56)],
 }
+SUBNETS["vmware_desktop"] = SUBNETS["libvirt"]
 
 TOPOLOGIES = {
     "aio": {
@@ -176,17 +182,22 @@ def memory_override(text):
 
 def host_networks(provider):
     """Networks this host already routes to, so that a lab does not shadow one of them."""
+    routes = []
     if WINDOWS:
         networks = parse_windows_routes(output(["route", "print", "-4"]))
     else:
         routes = json.loads(output(["ip", "-j", "-4", "route"]))
         networks = [ipaddress.ip_network(r["dst"], strict=False)
                     for r in routes if r["dst"] != "default"]
+    # VirtualBox and VMware keep the network of a deleted lab, and Vagrant uses it again.
+    kept = []
     if provider == "virtualbox":
-        # VirtualBox keeps the network of a deleted lab, and Vagrant uses it again.
         kept = parse_host_only_networks(output([vboxmanage(), "list", "hostonlyifs"]))
-        networks = [n for n in networks if not any(n.subnet_of(k) for k in kept)]
-    return networks
+    elif provider == "vmware_desktop":
+        kept = (parse_vmware_networks(output(["ipconfig"])) if WINDOWS else
+                [ipaddress.ip_network(r["dst"], strict=False) for r in routes
+                 if re.fullmatch(r"vmnet\d+", r.get("dev", "")) and r["dev"] != "vmnet8"])
+    return [n for n in networks if not any(n.subnet_of(k) for k in kept)]
 
 
 def parse_windows_routes(text):
@@ -200,6 +211,18 @@ def parse_host_only_networks(text):
     pairs = re.findall(r"^IPAddress: +(\S+)\s+^NetworkMask: +(\S+)", text, re.M)
     return [ipaddress.ip_network(f"{address}/{mask}", strict=False)
             for address, mask in pairs if mask != "0.0.0.0"]
+
+
+def parse_vmware_networks(text):
+    """The networks of VMware in `ipconfig`, whose labels depend on the language of Windows. VMnet8
+    is left out: it is the one that connects the machines to the Internet."""
+    networks = []
+    for number, details in re.findall(r"VMware Network Adapter VMnet(\d+):\s*$(.*?)(?=^\S|\Z)",
+                                      text, re.M | re.S):
+        pair = re.search(r": (\d+\.\d+\.\d+\.\d+)\s*\n[^\n]*: (255\.\d+\.\d+\.\d+)", details)
+        if pair and number != "8":
+            networks.append(ipaddress.ip_network("/".join(pair.groups()), strict=False))
+    return networks
 
 
 def pick_subnet(requested, labs, routes, provider="libvirt"):
@@ -279,7 +302,10 @@ def expose(lab, pick):
         ports = [{"name": name, "guest": guest, "host": pick(host)}
                  for component in machine["components"]
                  for name, guest, host, only_5 in EXPOSED.get(component, ())
-                 if not (only_5 and is_wazuh_4(lab["ansible_ref"]))]
+                 if not (only_5 and is_wazuh_4(lab["ansible_ref"]))
+                 # VMware forwards only to the machine's NAT address, where this indexer does not listen.
+                 and not (guest == 9200 and lab["topology"] != "aio"
+                          and lab["provider"] == "vmware_desktop")]
         for port in ports:
             # Outside an all-in-one lab, the indexer listens only on its address in the lab.
             if port["guest"] == 9200 and lab["topology"] != "aio":
@@ -550,6 +576,14 @@ def vboxmanage():
             or "VBoxManage")
 
 
+def vmrun():
+    """vmrun of VMware Workstation, which the Windows installer does not add to the PATH."""
+    folders = os.pathsep.join(
+        os.path.join(os.environ[variable], "VMware", "VMware Workstation")
+        for variable in ("ProgramFiles", "ProgramFiles(x86)") if os.environ.get(variable))
+    return (shutil.which("vmrun") or (WINDOWS and shutil.which("vmrun", path=folders)) or "vmrun")
+
+
 def windows_hypervisor():
     """Whether Hyper-V is running. VirtualBox then runs its machines through it."""
     if not WINDOWS:
@@ -564,9 +598,13 @@ def windows_hypervisor():
 
 
 def default_provider():
-    if WINDOWS or (not shutil.which("virsh") and shutil.which(vboxmanage())):
+    if not WINDOWS and shutil.which("virsh"):
+        return "libvirt"
+    if shutil.which(vboxmanage()):
         return "virtualbox"
-    return "libvirt"
+    if shutil.which(vmrun()):
+        return "vmware_desktop"
+    return "virtualbox" if WINDOWS else "libvirt"
 
 
 @contextlib.contextmanager
@@ -843,20 +881,45 @@ def unclaimed_memory_mb(stats):
     return total // 1024
 
 
+def vmware_machines():
+    """The name and the memory in MB of each VMware machine that is running, from its VMX file."""
+    machines = []
+    for line in output([vmrun(), "list"]).splitlines():
+        if line.strip().lower().endswith(".vmx"):
+            try:
+                text = Path(line.strip()).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            machines.append(parse_vmx(text))
+    return machines
+
+
+def parse_vmx(text):
+    values = {key.lower(): value for key, value in
+              re.findall(r'^\s*([\w.:]+)\s*=\s*"(.*)"\s*$', text, re.M)}
+    memory = values.get("memsize", "")
+    return values.get("displayname", ""), int(memory) if memory.isdigit() else 0
+
+
 def free_memory_mb(provider):
     total, available = host_memory_mb()
     if provider == "libvirt":
         stats = output(["virsh", "-c", "qemu:///system", "domstats", "--balloon", "--list-running"])
         return max(0, available - unclaimed_memory_mb(stats))
-    # VirtualBox does not tell how much of its memory a machine uses, so count all of it as used.
-    machines = output([vboxmanage(), "list", "--long", "runningvms"])
-    given = sum(map(int, re.findall(r"^Memory size:? +(\d+) ?MB", machines, re.M)))
+    # These two do not tell how much of its memory a machine uses, so count all of it as used.
+    if provider == "vmware_desktop":
+        given = sum(memory for _, memory in vmware_machines())
+    else:
+        machines = output([vboxmanage(), "list", "--long", "runningvms"])
+        given = sum(map(int, re.findall(r"^Memory size:? +(\d+) ?MB", machines, re.M)))
     return max(0, min(available, total - given))
 
 
 def running_machines(provider):
     if provider == "libvirt":
         return output(["virsh", "-c", "qemu:///system", "list", "--name"]).split()
+    if provider == "vmware_desktop":
+        return [name for name, _ in vmware_machines()]
     return re.findall(r'^"(.+)" \{', output([vboxmanage(), "list", "runningvms"]), re.M)
 
 
@@ -864,9 +927,24 @@ def start_machines(lab, *options):
     try:
         vagrant(lab, "up", *options)
     except LabError as error:
-        if lab["provider"] != "virtualbox":
-            raise
-        raise LabError("\n".join([str(error), *virtualbox_cleanup(lab)]))
+        if lab["provider"] == "virtualbox":
+            raise LabError("\n".join([str(error), *virtualbox_cleanup(lab)]))
+        if lab["provider"] == "vmware_desktop" and WINDOWS:
+            networks = parse_vmware_networks(output(["ipconfig"]))
+            raise LabError("\n".join([str(error), *vmware_network_hints(lab, networks)]))
+        raise
+
+
+def vmware_network_hints(lab, networks):
+    """What to do when VMware has no network for the lab, which the plugin then has to create.
+    `networks` are the ones that VMware has."""
+    if ipaddress.ip_network(lab["subnet"]) in networks:
+        return []
+    use = " or ".join(map(str, networks)) or "that of a host-only network made in its Virtual Network Editor"
+    return ["", "If Vagrant could not create a networking device, as happens with Workstation 26, use a "
+                "network that VMware already has:",
+            f"  - Delete this lab: wazuh-lab destroy {lab['name']}",
+            f"  - Create it again with the same options and --subnet {use}"]
 
 
 def virtualbox_cleanup(lab):
@@ -1014,6 +1092,10 @@ def doctor_checks(provider):
                "enable virtualization in the firmware, and add your user to the kvm group")
         yield ("libvirt", ok(runs("virsh", "-c", "qemu:///system", "list")),
                "install libvirt-daemon-system, and add your user to the libvirt group")
+    elif provider == "vmware_desktop":
+        yield ("VMware Workstation", ok(runs(vmrun(), "list")),
+               "install it from https://www.vmware.com/products/desktop-hypervisor/"
+               "workstation-and-fusion")
     else:
         version = runs(vboxmanage(), "--version")
         # It only warns when its kernel module is missing, and no machine starts then.
@@ -1025,6 +1107,18 @@ def doctor_checks(provider):
         plugins = runs("vagrant", "plugin", "list")
         yield ("vagrant-libvirt", ok(plugins) and "vagrant-libvirt" in plugins.stdout,
                "install it as https://vagrant-libvirt.github.io/vagrant-libvirt/installation.html says")
+    if provider == "vmware_desktop":
+        guide = "https://developer.hashicorp.com/vagrant/docs/providers/vmware/installation"
+        plugins = runs("vagrant", "plugin", "list")
+        yield ("vagrant-vmware-desktop",
+               ok(plugins) and "vagrant-vmware-desktop" in plugins.stdout,
+               f"install the plugin as {guide} says")
+        yield ("Vagrant VMware Utility", port_answers(VMWARE_UTILITY_PORT),
+               f"install it as {guide} says, and start its service, "
+               + ("VagrantVMware" if WINDOWS else "vagrant-vmware-utility") + (
+                   ". On Windows it may not find Workstation 26: "
+                   "https://github.com/hashicorp/vagrant-vmware-desktop/issues/177"
+                   if WINDOWS else ""))
     yield ("ssh", shutil.which("ssh") is not None,
            "add the optional feature 'OpenSSH Client' in the Windows settings" if WINDOWS else
            "install an OpenSSH client")
@@ -1071,7 +1165,7 @@ def cmd_up(args):
         ref = args.ref or (resolve_version(args.wazuh) if args.wazuh else DEFAULT_REF)
         lab = build_lab(args.name, args.topology or "aio",
                         pick_subnet(args.subnet, all_labs(), host_networks(provider), provider),
-                        args.box or DEFAULT_BOX, ref, args.memory, provider, args.agent)
+                        args.box or DEFAULT_BOXES[provider], ref, args.memory, provider, args.agent)
         if args.expose:
             reserved = {port["host"] for other in all_labs() for port in forwarded_ports(other)}
             expose(lab, lambda first: free_port(first, reserved, port_is_free))
@@ -1145,7 +1239,7 @@ def cmd_list(_args):
     for lab in labs:
         memory = sum(m["memory_mb"] for m in lab["machines"])
         print(f"{lab['name']:<20} {describe_state(lab, running):<15} "
-              f"{lab['provider']:<11} {lab['topology']:<12} {lab['ansible_ref']:<10} "
+              f"{lab['provider']:<14} {lab['topology']:<12} {lab['ansible_ref']:<10} "
               f"{lab['subnet']:<16} {memory} MB")
 
 
@@ -1256,7 +1350,8 @@ def build_parser():
     up.add_argument("--subnet", type=subnet_argument,
                     help="default: a free 10.77.x.0/24, or 192.168.56-63.0/24 on VirtualBox")
     up.add_argument("--box", help="Vagrant box, with a version for the provider "
-                                  f"(default: {DEFAULT_BOX})")
+                                  f"(default: {DEFAULT_BOXES['libvirt']}, or "
+                                  f"{DEFAULT_BOXES['vmware_desktop']} on VMware)")
     version = up.add_mutually_exclusive_group()
     version.add_argument("-w", "--wazuh", type=wazuh_version, metavar="VERSION",
                          help="Wazuh version: 4 or 4.14 for the latest release of that series, or an "

@@ -1,8 +1,9 @@
 # wazuh-lab-deployment
 
 `wazuh-lab` deploys Wazuh 5.x and 4.x labs on local virtual machines, for education and testing, never for
-production. Vagrant creates the machines on libvirt or VirtualBox, and wazuh-ansible installs Wazuh from inside the
-lab. [README.md](README.md) is the user documentation: read it for the commands, options and how a deployment works.
+production. Vagrant creates the machines on libvirt, VirtualBox or VMware Workstation, and wazuh-ansible installs Wazuh
+from inside the lab. [README.md](README.md) is the user documentation: read it for the commands, options and how a
+deployment works.
 
 ## Layout
 
@@ -25,7 +26,7 @@ Labs live outside the repository, in `~/.local/share/wazuh-lab/` (or `$WAZUH_LAB
 Start with the tool's own check. It names what is missing and where to get it:
 
 ```bash
-./wazuh-lab doctor                        # add --provider virtualbox to check that one instead
+./wazuh-lab doctor                        # --provider virtualbox or vmware_desktop checks that one instead
 ```
 
 When a check fails and the hint is not enough, look at what it tests (`doctor_checks` in `wazuh-lab`):
@@ -77,6 +78,12 @@ When the machines do not start on VirtualBox, the error ends with what `cleanup_
 `VBoxManage list vms`, `list hdds` and `list hostonlyifs` show what exists, and the machines are named
 `wazuh-lab-NAME-MACHINE` there too.
 
+On VMware (`vmware_desktop`), `vmrun list` shows the VMX files of the running machines, which are in the lab's
+`.vagrant/machines/MACHINE/vmware_desktop/`. The plugin works through the service `vagrant-vmware-utility`
+(`VagrantVMware` on Windows), on port 9922, with its log in `C:\ProgramData\HashiCorp\vagrant-vmware-desktop\logs` on
+Windows. It could not create networks with Workstation 26: see the README. Only an `aio` lab of 5.0 and a distributed
+lab of 4.14 have been deployed.
+
 `up` and `start` keep no log unless they run with `--log FILE`. Ask for it when a deployment has to be diagnosed
 afterwards.
 
@@ -98,7 +105,7 @@ python3 -m unittest discover tests
 ```
 
 - Keep `wazuh-lab` a single script with no dependencies outside the standard library. It must keep working on Linux
-  and Windows, and with both providers: check `WINDOWS` and `lab["provider"]` paths when touching shared code.
+  and Windows, and with every provider: check `WINDOWS` and `lab["provider"]` paths when touching shared code.
 - Report problems to the user with `LabError`, which prints without a traceback.
 - Put logic in functions that take and return plain values, and test them in `tests/test_wazuh_lab.py`. What needs
   Vagrant or SSH cannot be unit-tested: say so when a change was not tried on a real lab.
