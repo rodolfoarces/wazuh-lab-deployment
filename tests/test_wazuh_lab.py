@@ -506,6 +506,106 @@ IPV6Address:     fe80::800:27ff:fe00:0
             self.assertEqual(wl.running_machines("virtualbox"),
                              ["wazuh-lab-demo-wazuh", "My other VM"])
 
+    def test_vmware_networks_are_used_again(self):
+        ipconfig = """
+Windows-IP-Konfiguration
+
+Ethernet-Adapter VMware Network Adapter VMnet2:
+
+   Verbindungsspezifisches DNS-Suffix:
+   Verbindungslokale IPv6-Adresse  . : fe80::813b:a1f:a317:70e8%6
+   IPv4-Adresse  . . . . . . . . . . : 10.77.1.1
+   Subnetzmaske  . . . . . . . . . . : 255.255.255.0
+   Standardgateway . . . . . . . . . :
+
+Ethernet-Adapter VMware Network Adapter VMnet3:
+
+   Medienstatus. . . . . . . . . . . : Medium getrennt
+
+Ethernet-Adapter VMware Network Adapter VMnet8:
+
+   IPv4-Adresse  . . . . . . . . . . : 192.168.144.1
+   Subnetzmaske  . . . . . . . . . . : 255.255.255.0
+
+Ethernet-Adapter Ethernet:
+
+   IPv4-Adresse  . . . . . . . . . . : 192.168.1.20
+   Subnetzmaske  . . . . . . . . . . : 255.255.255.0
+"""
+        self.assertEqual(wl.parse_vmware_networks(ipconfig), [NET])
+        self.assertEqual(wl.parse_vmware_networks(ipconfig.replace("\n", "\r\n")), [NET])
+        route = "  10.77.1.0  255.255.255.0  On-link  10.77.1.1  291\n" \
+                "  192.168.144.0  255.255.255.0  On-link  192.168.144.1  291\n"
+        nat = ipaddress.ip_network("192.168.144.0/24")
+        with mock.patch.object(wl, "WINDOWS", True), \
+                mock.patch.object(wl, "output", side_effect=[route, ipconfig]):
+            self.assertEqual(wl.host_networks("vmware_desktop"), [nat])
+        routes = ('[{"dst": "default", "dev": "eth0"}, {"dst": "10.77.1.0/24", "dev": "vmnet2"}, '
+                  '{"dst": "192.168.144.0/24", "dev": "vmnet8"}]')
+        with mock.patch.object(wl, "WINDOWS", False), \
+                mock.patch.object(wl, "output", return_value=routes):
+            self.assertEqual(wl.host_networks("vmware_desktop"), [nat])
+            self.assertEqual(wl.host_networks("libvirt"), [NET, nat])
+
+    def test_vmware_failures_name_a_network_to_use(self):
+        demo = wl.build_lab("demo", "aio", NET, "box", "v5.0.0", provider="vmware_desktop")
+        other = ipaddress.ip_network("192.168.105.0/24")
+        self.assertIn("--subnet 192.168.105.0/24", "\n".join(wl.vmware_network_hints(demo, [other])))
+        self.assertIn("Virtual Network Editor", "\n".join(wl.vmware_network_hints(demo, [])))
+        self.assertEqual(wl.vmware_network_hints(demo, [other, NET]), [])  # it failed for another reason
+        with mock.patch.object(wl, "vagrant", side_effect=wl.LabError("vagrant up failed")), \
+                mock.patch.object(wl, "WINDOWS", True), \
+                mock.patch.object(wl, "output", return_value=""):
+            with self.assertRaisesRegex(wl.LabError, "vagrant up failed\n\nIf Vagrant could not"):
+                wl.start_machines(demo)
+
+    def test_running_vmware_machines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            vmx = Path(folder) / "ubuntu.vmx"
+            vmx.write_text('.encoding = "UTF-8"\ndisplayName = "wazuh-lab-demo-wazuh"\n'
+                           'memsize = "8192"\nnumvcpus = "2"\n')
+            listing = f"Total running VMs: 2\n{vmx}\n{Path(folder) / 'gone.vmx'}\n"
+            with mock.patch.object(wl, "output", return_value=listing), \
+                    mock.patch.object(wl, "host_memory_mb", return_value=(16000, 15000)):
+                self.assertEqual(wl.running_machines("vmware_desktop"), ["wazuh-lab-demo-wazuh"])
+                self.assertEqual(wl.free_memory_mb("vmware_desktop"), 16000 - 8192)
+        self.assertEqual(wl.parse_vmx(""), ("", 0))
+
+    def test_vmware_does_not_expose_an_indexer_it_cannot_reach(self):
+        for provider, topology, exposed in (("vmware_desktop", "distributed", False),
+                                            ("vmware_desktop", "aio", True),
+                                            ("virtualbox", "distributed", True)):
+            demo = wl.build_lab("demo", topology, NET, "box", "v5.0.0", provider=provider)
+            wl.expose(demo, lambda port: port)
+            guests = [port["guest"] for port in wl.forwarded_ports(demo)]
+            self.assertEqual(9200 in guests, exposed, (provider, topology))
+            self.assertIn(443, guests)
+
+    def test_default_provider(self):
+        for windows, installed, provider in (
+                (True, (), "virtualbox"), (True, ("vmrun",), "vmware_desktop"),
+                (True, ("vmrun", "VBoxManage"), "virtualbox"), (False, (), "libvirt"),
+                (False, ("vmrun",), "vmware_desktop"), (False, ("virsh", "vmrun"), "libvirt")):
+            with mock.patch.object(wl, "WINDOWS", windows), \
+                    mock.patch.object(wl.shutil, "which", side_effect=lambda name, path=None:
+                                      name if name in installed else None):
+                self.assertEqual(wl.default_provider(), provider, (windows, installed))
+
+    def test_every_provider_has_a_box_and_subnets(self):
+        self.assertEqual(set(wl.DEFAULT_BOXES), set(wl.PROVIDERS))
+        self.assertEqual(set(wl.SUBNETS), set(wl.PROVIDERS))
+
+    def test_doctor_checks_vmware(self):
+        def checks(plugins, port):
+            run = mock.Mock(returncode=0, stdout=plugins, stderr="")
+            with mock.patch.object(wl.subprocess, "run", return_value=run), \
+                    mock.patch.object(wl, "port_answers", return_value=port):
+                return {name: ok for name, ok, _ in wl.doctor_checks("vmware_desktop")}
+        self.assertEqual({k: v for k, v in checks("No plugins installed.", False).items() if not v},
+                         {"vagrant-vmware-desktop": False, "Vagrant VMware Utility": False})
+        found = checks("vagrant-vmware-desktop (3.0.5, global)", True)
+        self.assertTrue(found["vagrant-vmware-desktop"] and found["Vagrant VMware Utility"])
+
     def test_host_memory(self):  # reads that of the host that runs the tests
         total, available = wl.host_memory_mb()
         self.assertGreater(available, 0)
