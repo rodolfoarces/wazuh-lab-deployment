@@ -1,0 +1,28 @@
+---
+# Runs before the 5.x playbooks of wazuh-ansible, in the same run, so that they see the variables it sets.
+# The manager only creates an enrollment token for an address that its certificates name, and those playbooks
+# name the address of the machine in the lab. This adds the other addresses of the machine and, in a lab
+# created with --expose, the address of the host (lab_host_addresses, in the inventory), with the variables
+# that wazuh-ansible has for it: wazuh_manager_ips for a single node, which it refuses in a distributed
+# deployment, and extra_ips there. The certificates always name 127.0.0.1. They are issued when the manager
+# is installed: a lab deployed before keeps the ones it has.
+
+- name: Addresses that the manager certificates name
+  hosts: aio:managers
+  become: false
+  gather_facts: true
+  gather_subset: ["!all", "network"]
+  vars:
+    manager_addresses: >-
+      {{ (ansible_facts.all_ipv4_addresses | sort + lab_host_addresses | default([])) | unique
+         | reject('equalto', private_ip) | list }}
+  tasks:
+    - name: Manager | Addresses of an all-in-one lab
+      ansible.builtin.set_fact:
+        wazuh_manager_ips: "{{ manager_addresses }}"
+      when: "'aio' in group_names"
+
+    - name: Manager | Addresses of a distributed lab
+      ansible.builtin.set_fact:
+        extra_ips: "{{ manager_addresses }}"
+      when: "'aio' not in group_names"

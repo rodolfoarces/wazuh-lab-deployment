@@ -2,6 +2,8 @@ import hashlib
 import importlib.util
 import io
 import ipaddress
+import os
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -19,14 +21,16 @@ spec.loader.exec_module(wl)
 NET = ipaddress.ip_network("10.77.1.0/24")
 
 
-def lab(topology, memory=(), ref="v5.0.0"):
-    return wl.build_lab("demo", topology, NET, "box", ref, memory)
+def lab(topology, memory=(), ref="v5.0.0", agent=False):
+    return wl.build_lab("demo", topology, NET, "box", ref, memory, agent=agent)
 
 
 class LabTest(unittest.TestCase):
     def test_aio_runs_every_component_on_one_machine(self):
-        ips = {wl.component_ip(lab("aio"), c) for c in wl.COMPONENT_GROUPS}
-        self.assertEqual(ips, {"10.77.1.10"})
+        demo = lab("aio")
+        self.assertEqual(wl.lab_components(demo), ["indexer", "manager", "dashboard"])
+        self.assertEqual({wl.component_ip(demo, c) for c in wl.lab_components(demo)},
+                         {"10.77.1.10"})
 
     def test_distributed_puts_indexer_and_dashboard_together(self):
         demo = lab("distributed")
@@ -50,6 +54,137 @@ class LabTest(unittest.TestCase):
         self.assertEqual(wl.component_ip(demo, "manager"), "10.77.1.10")
         self.assertEqual(wl.component_ip(demo, "indexer"), "10.77.1.11")
         self.assertEqual(wl.component_ip(demo, "dashboard"), "10.77.1.11")
+
+    def test_agent_is_one_more_machine(self):
+        for ref in ("v5.0.0", "v4.14.12"):
+            for topology, ip in (("aio", "10.77.1.11"), ("distributed", "10.77.1.12")):
+                plain, demo = lab(topology, ref=ref), lab(topology, ref=ref, agent=True)
+                self.assertEqual(demo["machines"][:-1], plain["machines"])
+                self.assertEqual(demo["machines"][-1], {**wl.AGENT, "ip": ip,
+                                                        "hosts": [["agents", "agent"]]})
+                self.assertEqual(wl.lab_components(demo)[-1], "agent")
+                self.assertEqual(wl.controller(demo), wl.controller(plain))
+                self.assertIn(f"[agents]\nagent ansible_host={ip} private_ip={ip} "
+                              "ansible_ssh_private_key_file=/home/vagrant/wazuh-lab/keys/agent\n",
+                              wl.render_inventory(demo))
+                self.assertNotIn("agent", wl.render_inventory(plain))
+                self.assertIsNone(wl.agent_machine(plain))
+        self.assertEqual(len(wl.TOPOLOGIES["aio"]["machines"]), 1)
+        demo = lab("aio", [("agent", 2048)], agent=True)
+        self.assertEqual([m["memory_mb"] for m in demo["machines"]], [8192, 2048])
+        self.assertEqual(wl.AGENT["memory_mb"], 1024)
+        with self.assertRaises(wl.LabError):
+            lab("aio", [("agent", 2048)])
+
+    def test_agent_playbooks(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "ansible") as ansible, \
+                mock.patch.object(wl, "ssh"), mock.patch.object(wl, "fetch_state"), \
+                mock.patch.object(wl, "pack"), mock.patch("builtins.print"):
+            demo = lab("distributed", agent=True)
+            wl.install_wazuh(demo, Path(folder), use_cache=False)
+            self.assertEqual(ansible.call_args_list, [
+                mock.call(demo, "../playbooks/wazuh-5-addresses.yml", "wazuh-distributed.yml"),
+                mock.call(demo, "wazuh-agent.yml", "-e",
+                          "wazuh_enrollment_token_address=10.77.1.10")])
+            ansible.reset_mock()
+            old = lab("aio", ref="v4.14.12", agent=True)
+            wl.install_wazuh(old, Path(folder), use_cache=False)
+            [call] = ansible.call_args_list
+            self.assertEqual(call.args[-3:], ("../playbooks/wazuh-4-passwords.yml",
+                                              "../playbooks/wazuh-aio-indexer.yml",
+                                              "../playbooks/wazuh-4-agent.yml"))
+            self.assertEqual(call.args[1:6], ("--become", "-e", "@../playbooks/wazuh-4-vars.yml",
+                                             "../playbooks/wazuh-4-certificates.yml",
+                                             "playbooks/wazuh-single.yml"))
+            ansible.reset_mock()
+            wl.install_wazuh(lab("aio", ref="v4.14.12"), Path(folder), use_cache=False)
+            self.assertNotIn("../playbooks/wazuh-4-agent.yml", ansible.call_args.args)
+
+    def test_agent_state(self):
+        self.assertEqual(wl.agent_state("active\nenrolled\n"), (True, "enrolled"))
+        self.assertEqual(wl.agent_state("active\n"),
+                         (False, "running, but not enrolled in the manager"))
+        self.assertEqual(wl.agent_state("inactive\nenrolled\n"), (False, "service inactive"))
+        self.assertEqual(wl.agent_state(""), (False, "the machine does not answer"))
+
+    def test_ssh_names_the_machines(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "vagrant", return_value=0) as vagrant, \
+                mock.patch("sys.stderr") as stderr:
+            (Path(folder) / "demo").mkdir()
+            demo = lab("distributed", agent=True)
+            wl.save_lab(demo)
+            self.assertEqual(wl.main(["ssh", "demo", "agent"]), 0)
+            vagrant.assert_called_once_with(demo, "ssh", "agent", check=False)
+            self.assertEqual(wl.main(["ssh", "demo", "indexer"]), 1)
+            self.assertIn("(manager, indexer-dashboard, agent)",
+                          "".join(c.args[0] for c in stderr.write.call_args_list))
+
+    def test_exposed_ports(self):
+        demo = lab("distributed", agent=True)
+        wl.expose(demo, lambda first: first)
+        self.assertEqual([m.get("forwarded_ports") for m in demo["machines"]], [
+            [{"name": "manager API", "guest": 55000, "host": 55000},
+             *({"name": f"agent port {n}", "guest": n, "host": n} for n in (1514, 1515, 1517))],
+            [{"name": "indexer API", "guest": 9200, "host": 9200, "guest_ip": "10.77.1.11"},
+             {"name": "dashboard", "guest": 443, "host": 8443}], None])
+        old = lab("aio", ref="v4.14.12")
+        wl.expose(old, lambda first: first + 1)
+        self.assertEqual([(p["guest"], p["host"]) for p in wl.forwarded_ports(old)],
+                         [(9200, 9201), (55000, 55001), (1514, 1515), (1515, 1516), (443, 8444)])
+        self.assertNotIn("guest_ip", wl.forwarded_ports(old)[0])  # it listens on every address
+        self.assertEqual(wl.forwarded_ports(lab("aio")), [])
+
+    def test_exposed_labs_tell_the_certificates_the_address_of_the_host(self):
+        self.assertNotIn("lab_host_addresses", wl.render_inventory(lab("aio")))
+        self.assertTrue(wl.render_inventory(lab("aio"), ["192.168.1.20"]).endswith(
+            "\nlab_host_addresses=[\"192.168.1.20\"]\n"))
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "ansible"), \
+                mock.patch.object(wl, "ssh"), mock.patch.object(wl, "fetch_state"), \
+                mock.patch.object(wl, "pack"), mock.patch("builtins.print"), \
+                mock.patch.object(wl, "host_address", return_value="192.168.1.20"):
+            for ref, exposed, expected in (("v4.14.12", True, True), ("v4.14.12", False, False),
+                                           ("v5.0.0", True, True)):
+                demo = lab("aio", ref=ref)
+                if exposed:
+                    wl.expose(demo, lambda first: first)
+                wl.install_wazuh(demo, Path(folder), use_cache=False)
+                inventory = (Path(folder) / "inventory.ini").read_text()
+                self.assertEqual("192.168.1.20" in inventory, expected, (ref, exposed))
+
+    def test_free_port_skips_other_labs_and_busy_ports(self):
+        reserved = {8443}
+        self.assertEqual(wl.free_port(8443, reserved, lambda port: port != 8444), 8445)
+        self.assertEqual(wl.free_port(8443, reserved, lambda port: True), 8444)
+        with self.assertRaises(wl.LabError):
+            wl.free_port(65535, {65535}, lambda port: True)
+        with wl.socket.socket() as listener:
+            listener.bind(("0.0.0.0", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            self.assertFalse(wl.port_is_free(port))
+            self.assertTrue(wl.port_answers(port))
+        self.assertTrue(wl.port_is_free(port))
+        self.assertFalse(wl.port_answers(port))
+
+    def test_a_second_exposed_lab_gets_other_ports(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "require_host"), mock.patch("builtins.print"), \
+                mock.patch.object(wl, "host_networks", return_value=[]), \
+                mock.patch.object(wl, "port_is_free", return_value=True), \
+                mock.patch.object(wl, "check_memory"), mock.patch.object(wl, "machine_states"), \
+                mock.patch.object(wl, "vagrant"), mock.patch.object(wl, "print_access"), \
+                mock.patch.object(wl, "print_verification", return_value=0), \
+                mock.patch.object(wl, "fetch_ansible"), mock.patch.object(wl, "install_wazuh"):
+            for name in ("one", "two", "three"):
+                (Path(folder) / name / "wazuh-ansible").mkdir(parents=True)
+            wl.main(["up", "one", "--expose"])
+            wl.main(["up", "two"])
+            wl.main(["up", "three", "--expose"])
+            ports = {name: [p["host"] for p in wl.forwarded_ports(wl.load_lab(name))]
+                     for name in ("one", "two", "three")}
+            self.assertEqual(ports, {"one": [9200, 55000, 1514, 1515, 1517, 8443], "two": [],
+                                     "three": [9201, 55001, 1516, 1518, 1519, 8444]})
 
     def test_latest_tag(self):
         tags = ["v4.9.2", "v4.14.9", "v4.14.12", "v4.14.13-rc1", "v5.0.0", "v5.1.0-beta1"]
@@ -100,6 +235,10 @@ class LabTest(unittest.TestCase):
                              {"wazuh": ["i", "m", "f", "d"]})
             self.assertEqual(wl.packages_by_machine(lab("distributed", ref=ref), files),
                              {"manager": ["m", "f"], "indexer-dashboard": ["i", "d"]})
+            self.assertEqual(wl.packages_by_machine(lab("distributed", ref=ref, agent=True),
+                                                    {**files, "agent": ["a"]}),
+                             {"manager": ["m", "f"], "indexer-dashboard": ["i", "d"],
+                              "agent": ["a"]})
 
     def test_ansible_runs_on_the_manager(self):
         for ref in ("v5.0.0", "v4.14.12"):
@@ -205,7 +344,8 @@ class LabTest(unittest.TestCase):
             demo = lab("aio")
             wl.install_wazuh(demo, Path(folder), use_cache=False)
             self.assertFalse(urls.exists())
-            ansible.assert_called_once_with(demo, "wazuh-aio.yml")
+            ansible.assert_called_once_with(demo, "../playbooks/wazuh-5-addresses.yml",
+                                            "wazuh-aio.yml", "../playbooks/wazuh-aio-indexer.yml")
 
     def test_up_never_redeploys_by_itself(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
@@ -222,6 +362,95 @@ class LabTest(unittest.TestCase):
             self.assertEqual(install.call_count, 1)
             wl.main(["up", "demo", "--redeploy"])
             self.assertEqual(install.call_count, 2)
+
+    def test_resuming_removes_what_a_failed_start_left(self):
+        states = {"wazuh": "not_created", "agent": "not_created"}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "require_host"), mock.patch("builtins.print"), \
+                mock.patch.object(wl, "host_networks", return_value=[]), \
+                mock.patch.object(wl, "check_memory"), mock.patch.object(wl, "fetch_ansible"), \
+                mock.patch.object(wl, "machine_states", side_effect=lambda lab: dict(states)), \
+                mock.patch.object(wl, "print_access"), mock.patch("sys.stderr"), \
+                mock.patch.object(wl, "print_verification", return_value=0), \
+                mock.patch.object(wl, "install_wazuh"), \
+                mock.patch.object(wl, "vagrant", side_effect=wl.LabError("no")) as vagrant:
+            (Path(folder) / "demo/wazuh-ansible").mkdir(parents=True)
+            self.assertEqual(wl.main(["up", "demo", "--agent"]), 1)  # a new lab has nothing to remove
+            self.assertEqual([c.args[1:] for c in vagrant.call_args_list], [("up",)])
+            vagrant.reset_mock(side_effect=True)
+            states["wazuh"] = "running"  # what exists is left alone
+            self.assertEqual(wl.main(["up", "demo"]), 0)
+            self.assertEqual([(c.args[1:], c.kwargs) for c in vagrant.call_args_list], [
+                (("destroy", "--force", "agent"), {"check": False, "quiet": True}),
+                (("up",), {})])
+
+    def test_virtualbox_failures_say_what_to_clean(self):
+        demo = wl.build_lab("demo", "aio", NET, "box", "v5.0.0", provider="virtualbox", agent=True)
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "wazuh-lab-demo-agent").mkdir()
+            (Path(folder) / "wazuh-lab-demo-wazuh").mkdir()
+            text = "\n".join(wl.cleanup_hints(demo, {"agent": "not_created"}, ["wazuh-lab-demo-wazuh"],
+                                              Path(folder), kvm=True))
+            self.assertIn('VBoxManage unregistervm "wazuh-lab-demo-wazuh" --delete', text)
+            self.assertIn(f"The folder {Path(folder) / 'wazuh-lab-demo-agent'} is left", text)
+            self.assertIn("KVM is running machines", text)
+            self.assertIn("wazuh-lab destroy demo", text)
+            text = "\n".join(wl.cleanup_hints(demo, {"wazuh": "running", "agent": "poweroff"},
+                                              ["wazuh-lab-demo-wazuh"], Path(folder), kvm=False))
+            for absent in ("unregistervm", "is left", "KVM"):  # Vagrant manages both machines
+                self.assertNotIn(absent, text)
+        failure = mock.patch.object(wl, "vagrant", side_effect=wl.LabError("vagrant up failed"))
+        with failure, mock.patch.object(wl, "virtualbox_cleanup", return_value=["hints"]):
+            with self.assertRaisesRegex(wl.LabError, "vagrant up failed\nhints"):
+                wl.start_machines(demo)
+            with self.assertRaisesRegex(wl.LabError, "^vagrant up failed$"):
+                wl.start_machines(lab("aio"))  # libvirt
+        vms = '"wazuh-lab-demo-wazuh" {0b3c}\n"Other" {11aa}\n'
+        properties = "API version: 7_1\nDefault machine folder:          /home/u/VirtualBox VMs\n"
+        with mock.patch.object(wl, "machine_states", side_effect=wl.LabError("no")), \
+                mock.patch.object(wl, "running_machines", return_value=[]), \
+                mock.patch.object(wl, "output", side_effect=lambda command: {
+                    "systemproperties": properties, "vms": vms}[command[-1]]):
+            self.assertIn('VBoxManage unregistervm "wazuh-lab-demo-wazuh" --delete',
+                          "\n".join(wl.virtualbox_cleanup(demo)))
+
+    def test_log_gets_what_the_command_and_its_programs_print(self):
+        # In another process: the log takes over its output, which here is that of the tests.
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "up.log"
+            program = (
+                "import importlib.util, subprocess, sys\n"
+                "from importlib.machinery import SourceFileLoader\n"
+                f"loader = SourceFileLoader('wazuh_lab', {SCRIPT!r})\n"
+                "wl = importlib.util.module_from_spec(\n"
+                "    importlib.util.spec_from_loader('wazuh_lab', loader))\n"
+                "loader.exec_module(wl)\n"
+                f"with wl.logged({str(log)!r}, 'title'):\n"
+                "    print('from the command')\n"
+                "    subprocess.run([sys.executable, '-u', '-c', 'import sys; print(1); "
+                "print(2, file=sys.stderr)'])\n"
+                "    print('an error', file=sys.stderr)\n"
+                "print('after')\n")
+            for _ in range(2):  # the second run adds to the file
+                run = subprocess.run([sys.executable, "-B", "-c", program], capture_output=True,
+                                     text=True)
+                self.assertEqual(run.stderr, "")
+            printed = "from the command\n1\n2\nan error\n"
+            self.assertEqual(run.stdout, printed + "after\n")
+            first, second = log.read_text().split("====")[1:]
+            self.assertEqual(first.split("\n", 1)[1], printed)
+            self.assertEqual(second.split("\n", 1)[1], printed)
+            self.assertIn("title", second)
+
+            # A command that fails before it creates anything, whatever this host has.
+            run = subprocess.run(
+                [sys.executable, "-B", SCRIPT, "up", "demo", "--memory", "none=2048", "--log",
+                 str(log)], capture_output=True, text=True,
+                env={**os.environ, "WAZUH_LAB_HOME": folder})
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("wazuh-lab: ", run.stdout)
+            self.assertTrue(log.read_text().endswith("wazuh-lab up demo\n" + run.stdout))
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ["up.log"])
 
     def test_describe_state(self):
         demo = lab("distributed")
@@ -281,6 +510,36 @@ IPV6Address:     fe80::800:27ff:fe00:0
         total, available = wl.host_memory_mb()
         self.assertGreater(available, 0)
         self.assertGreater(total, available)
+
+    def test_spare_cpu_only_on_top_of_hyper_v(self):
+        for hyperv, spare in ((True, "1"), (False, "0")):
+            with mock.patch.object(wl, "windows_hypervisor", return_value=hyperv), \
+                    mock.patch.object(wl.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                wl.vagrant(lab("aio"), "up")
+            self.assertEqual(run.call_args.kwargs["env"]["WAZUH_LAB_SPARE_CPU"], spare)
+
+    def test_known_hosts_is_quoted_only_when_it_has_spaces(self):
+        for folder, option in (("/labs/demo", "UserKnownHostsFile=/labs/demo/known_hosts"),
+                               ("/my labs/demo", 'UserKnownHostsFile="/my labs/demo/known_hosts"')):
+            with mock.patch.object(wl, "lab_dir", return_value=Path(folder)), \
+                    mock.patch.object(wl.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                wl.ssh(lab("aio"), lab("aio")["machines"][0], "true")
+            self.assertIn(option, run.call_args.args[0])
+
+    def test_verification_retries_until_wazuh_answers(self):
+        failed, passed = [("dashboard", False, "HTTP 503")], [("dashboard", True, "status green")]
+        for wait, results, code in ((600, [failed, failed, passed], 0), (0, [failed], 1)):
+            with mock.patch.object(wl, "verify_lab", side_effect=results) as verify, \
+                    mock.patch.object(wl.time, "sleep"), mock.patch("builtins.print"):
+                self.assertEqual(wl.print_verification(lab("aio"), wait=wait), code)
+            self.assertEqual(verify.call_count, len(results))
+
+    def test_windows_hypervisor(self):  # asks the host that runs the tests
+        self.assertIsInstance(wl.windows_hypervisor(), bool)
+        with mock.patch.object(wl, "WINDOWS", False):
+            self.assertFalse(wl.windows_hypervisor())
 
     def test_host_networks(self):  # the same
         self.assertTrue(wl.host_networks("libvirt"))

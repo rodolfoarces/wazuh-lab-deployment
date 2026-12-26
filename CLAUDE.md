@@ -12,7 +12,9 @@ lab. [README.md](README.md) is the user documentation: read it for the commands,
 | `wazuh-lab.cmd` | Windows launcher for the script |
 | `templates/Vagrantfile` | Copied into each lab. It reads the machines from the lab's `lab.json` |
 | `playbooks/setup.sh` | Installs Ansible in a virtual environment on the lab machine that runs the playbooks |
-| `playbooks/wazuh-4-*.yml` | Variables and password changes that only 4.x labs need |
+| `playbooks/wazuh-4-*.yml` | Variables, certificates, password changes and the agent playbook that only 4.x labs need |
+| `playbooks/wazuh-5-addresses.yml` | Runs first in 5.x labs: the addresses that the manager certificates name |
+| `playbooks/wazuh-aio-indexer.yml` | Runs last in all-in-one labs: the indexer listens on every address |
 | `tests/test_wazuh_lab.py` | Unit tests. They load the script as a module and need no virtual machine |
 
 Labs live outside the repository, in `~/.local/share/wazuh-lab/` (or `$WAZUH_LAB_HOME`): `labs/NAME/` holds
@@ -49,7 +51,8 @@ installed as the user, not with `sudo`.
 ./wazuh-lab credentials NAME              # prints passwords: do not paste them into commits, issues or chats
 ```
 
-Inside a machine, the services are `wazuh-indexer`, `wazuh-manager` and `wazuh-dashboard`:
+Inside a machine, the services are `wazuh-indexer`, `wazuh-manager` and `wazuh-dashboard`, and `wazuh-agent` on
+the machine `agent` of a lab created with `--agent`:
 
 ```bash
 systemctl status wazuh-indexer wazuh-manager wazuh-dashboard
@@ -65,6 +68,17 @@ VAGRANT_CWD=~/.local/share/wazuh-lab/labs/NAME VAGRANT_LOG=info vagrant up   # v
 virsh -c qemu:///system list --all; virsh -c qemu:///system net-list --all
 cat ~/.local/share/wazuh-lab/labs/NAME/lab.json
 ```
+
+A lab created with `--expose` has its ports in `forwarded_ports` of `lab.json`. On libvirt each one is an `ssh -L`
+process that Vagrant starts with the machine, with its log in the lab's `.vagrant/machines/MACHINE/libvirt/logs/`; on
+VirtualBox it is a NAT rule of the machine. `ss -ltn` shows what listens on this host.
+
+When the machines do not start on VirtualBox, the error ends with what `cleanup_hints` found. The same by hand:
+`VBoxManage list vms`, `list hdds` and `list hostonlyifs` show what exists, and the machines are named
+`wazuh-lab-NAME-MACHINE` there too.
+
+`up` and `start` keep no log unless they run with `--log FILE`. Ask for it when a deployment has to be diagnosed
+afterwards.
 
 A deployment that fails leaves Ansible and the playbooks on the controller machine, in `/home/vagrant/wazuh-lab`,
 and `./wazuh-lab up NAME` resumes it. Read the Ansible output before retrying: the failing task is usually the answer.

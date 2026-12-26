@@ -18,11 +18,24 @@ Vagrant.configure("2") do |config|
         libvirt__network_name: "wazuh-lab-#{lab['name']}",
         libvirt__dhcp_enabled: false
 
+      # The ports that --expose opens on every address of this host.
+      (machine["forwarded_ports"] || []).each do |port|
+        options = { guest: port["guest"], host: port["host"], host_ip: "0.0.0.0" }
+        # A service that listens only on the address in the lab: the indexer of a distributed lab.
+        options[:guest_ip] = port["guest_ip"] if port["guest_ip"]
+        # libvirt forwards with ssh, from inside the machine: to its address in the lab, where the
+        # services answer. gateway_ports lets ssh accept connections from other computers.
+        options.merge!(guest_ip: machine["ip"], gateway_ports: true) if lab["provider"] == "libvirt"
+        node.vm.network "forwarded_port", **options
+      end
+
       node.vm.provider "libvirt" do |libvirt|
         libvirt.default_prefix = "wazuh-lab-#{lab['name']}-"
         libvirt.cpus = machine["cpus"]
         libvirt.memory = machine["memory_mb"]
         libvirt.machine_virtual_size = machine["disk_gb"]
+        # The plugin asks for cirrus, which the QEMU of RHEL 10 and its derivatives does not have.
+        libvirt.video_type = "virtio"
       end
 
       node.vm.provider "virtualbox" do |virtualbox, override|
@@ -36,6 +49,14 @@ Vagrant.configure("2") do |config|
         if RbConfig::CONFIG["host_cpu"] =~ /x86_64|x64|amd64/i
           virtualbox.customize ["modifyvm", :id, "--ostype", "Ubuntu_64", "--ioapic", "on",
                                 "--paravirtprovider", "kvm"]
+          # On top of Hyper-V, the whole machine freezes for minutes while its last CPU is busy, because
+          # VirtualBox runs all the timers there: https://github.com/VirtualBox/virtualbox/issues/1003
+          # So the last one is a spare that is never plugged in, and Linux does not see it. Enabling
+          # hot-plugging plugs in the CPUs that the machine has at that moment.
+          spare = ENV["WAZUH_LAB_SPARE_CPU"] == "1"
+          virtualbox.customize ["modifyvm", :id, "--cpus", machine["cpus"]]
+          virtualbox.customize ["modifyvm", :id, "--cpu-hotplug", spare ? "on" : "off"]
+          virtualbox.customize ["modifyvm", :id, "--cpus", machine["cpus"] + 1] if spare
         end
         override.vm.disk :disk, size: "#{machine['disk_gb']}GB", primary: true
       end

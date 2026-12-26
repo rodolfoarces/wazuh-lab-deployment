@@ -1,0 +1,16 @@
+---
+# Installs the Wazuh agent on the machine that --agent adds to a 4.x lab. The agent playbook of wazuh-ansible
+# 4.x is an example with placeholders for the hosts and the manager, so this one applies its role instead.
+# The agent enrolls by itself in the manager it is given. Runs with the variables of wazuh-4-vars.yml.
+
+- name: Wazuh agent
+  hosts: agents
+  roles:
+    - role: ../wazuh-ansible/roles/wazuh/ansible-wazuh-agent
+  vars:
+    wazuh_managers:
+      - address: "{{ manager_ip }}"
+        port: 1514
+        protocol: tcp
+        max_retries: 5
+        retry_interval: 5
