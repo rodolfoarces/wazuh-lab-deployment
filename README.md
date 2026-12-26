@@ -103,8 +103,8 @@ or KVM and libvirt. It also needs the Vagrant VMware Utility and the `vagrant-vm
 neither libvirt nor VirtualBox is installed, or with `up NAME --provider vmware_desktop`.
 
 > [!NOTE]
-> VMware support is experimental: only an `aio` lab of 5.0 has been deployed, from Windows with Workstation 26.
-> Distributed labs, `--expose` and VMware on Linux have not been tried.
+> VMware support is experimental: only an `aio` lab of 5.0 and a distributed lab of 4.14 have been deployed,
+> from Windows with Workstation 26. `--agent`, `--expose` and VMware on Linux have not been tried.
 
 - On Windows, the utility may not find Workstation 26, and its installer then refuses to run. See
   [this issue](https://github.com/hashicorp/vagrant-vmware-desktop/issues/177).
@@ -112,7 +112,8 @@ neither libvirt nor VirtualBox is installed, or with `up NAME --provider vmware_
   VMnet1: `ipconfig` shows its address, and `--subnet` takes its subnet, such as `--subnet 192.168.105.0/24`. Each lab
   needs its own.
 - The machines use the box `bento/ubuntu-24.04`, because the one of the other providers has no version for VMware.
-  It uses about half of its 64 GB disk for the system, and leaves the rest unassigned.
+  It leaves half of its 64 GB disk unassigned, so the first start adds that to the system's filesystem: a 4.x manager
+  uses almost 30 GB while it prepares its vulnerability database.
 - VMware keeps the network of a deleted lab, and the next lab uses it again. The Virtual Network Editor of VMware
   removes it.
 - With `--expose`, a distributed lab does not publish the indexer API: VMware cannot forward to the only address where

@@ -81,7 +81,8 @@ When the machines do not start on VirtualBox, the error ends with what `cleanup_
 On VMware (`vmware_desktop`), `vmrun list` shows the VMX files of the running machines, which are in the lab's
 `.vagrant/machines/MACHINE/vmware_desktop/`. The plugin works through the service `vagrant-vmware-utility`
 (`VagrantVMware` on Windows), on port 9922, with its log in `C:\ProgramData\HashiCorp\vagrant-vmware-desktop\logs` on
-Windows. It could not create networks with Workstation 26: see the README. Only an `aio` lab of 5.0 has been deployed.
+Windows. It could not create networks with Workstation 26: see the README. Only an `aio` lab of 5.0 and a distributed
+lab of 4.14 have been deployed.
 
 `up` and `start` keep no log unless they run with `--log FILE`. Ask for it when a deployment has to be diagnosed
 afterwards.
