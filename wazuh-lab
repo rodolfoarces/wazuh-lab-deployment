@@ -56,7 +56,7 @@ TOPOLOGIES = {
     "aio": {
         "description": "One VM with the Wazuh indexer, manager and dashboard",
         "machines": [
-            {"name": "wazuh", "cpus": 4, "memory_mb": 8192, "disk_gb": 60,
+            {"name": "wazuh", "cpus": 2, "memory_mb": 8192, "disk_gb": 60,
              "components": ["indexer", "manager", "dashboard"]},
         ],
     },
@@ -550,6 +550,19 @@ def vboxmanage():
             or "VBoxManage")
 
 
+def windows_hypervisor():
+    """Whether Hyper-V is running. VirtualBox then runs its machines through it."""
+    if not WINDOWS:
+        return False
+    present = ctypes.c_int(0)
+    try:  # capability 0 is WHvCapabilityCodeHypervisorPresent
+        failed = ctypes.windll.LoadLibrary("WinHvPlatform.dll").WHvGetCapability(
+            0, ctypes.byref(present), ctypes.sizeof(present), None)
+    except (OSError, AttributeError):
+        return False
+    return not failed and bool(present.value)
+
+
 def default_provider():
     if WINDOWS or (not shutil.which("virsh") and shutil.which(vboxmanage())):
         return "virtualbox"
@@ -606,7 +619,8 @@ def step(text):
 
 def vagrant(lab, *args, check=True, quiet=False):
     env = {**os.environ, "VAGRANT_CWD": str(lab_dir(lab["name"])),
-           "VAGRANT_DEFAULT_PROVIDER": lab["provider"]}
+           "VAGRANT_DEFAULT_PROVIDER": lab["provider"],
+           "WAZUH_LAB_SPARE_CPU": "1" if windows_hypervisor() else "0"}  # see the Vagrantfile
     silence = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL} if quiet else {}
     code = subprocess.run(["vagrant", *args], env=env, **silence).returncode
     if check and code:
@@ -627,9 +641,11 @@ def remove_leftovers(lab, states):
 
 def ssh(lab, machine, command, stdin=None, terminal=False, check=True, capture=False):
     """Run a command on a machine. `stdin` is what it reads: bytes, an open file, or nothing."""
-    known_hosts = lab_dir(lab["name"]) / "known_hosts"
+    known_hosts = (lab_dir(lab["name"]) / "known_hosts").as_posix()
+    if " " in known_hosts:  # only then, because the ssh of Git for Windows refuses needless quotes
+        known_hosts = f'"{known_hosts}"'
     arguments = ["ssh", "-i", str(machine_key(lab, machine)), "-o", "IdentitiesOnly=yes",
-                 "-o", f'UserKnownHostsFile="{known_hosts.as_posix()}"',
+                 "-o", f"UserKnownHostsFile={known_hosts}",
                  "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR",
                  "-o", "ServerAliveInterval=30", *(["-t"] if terminal else []),
                  f"vagrant@{machine['ip']}", command]
@@ -1183,7 +1199,7 @@ def cmd_start(args):
     check_memory(lab, args.force, machine_states(lab))
     start_machines(lab, "--no-provision")
     step("Checking Wazuh")
-    return print_verification(lab, wait=300)
+    return print_verification(lab, wait=600)  # a slow host needs more than 5 minutes
 
 
 def cmd_destroy(args):

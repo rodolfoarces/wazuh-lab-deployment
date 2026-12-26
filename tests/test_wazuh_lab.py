@@ -511,6 +511,36 @@ IPV6Address:     fe80::800:27ff:fe00:0
         self.assertGreater(available, 0)
         self.assertGreater(total, available)
 
+    def test_spare_cpu_only_on_top_of_hyper_v(self):
+        for hyperv, spare in ((True, "1"), (False, "0")):
+            with mock.patch.object(wl, "windows_hypervisor", return_value=hyperv), \
+                    mock.patch.object(wl.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                wl.vagrant(lab("aio"), "up")
+            self.assertEqual(run.call_args.kwargs["env"]["WAZUH_LAB_SPARE_CPU"], spare)
+
+    def test_known_hosts_is_quoted_only_when_it_has_spaces(self):
+        for folder, option in (("/labs/demo", "UserKnownHostsFile=/labs/demo/known_hosts"),
+                               ("/my labs/demo", 'UserKnownHostsFile="/my labs/demo/known_hosts"')):
+            with mock.patch.object(wl, "lab_dir", return_value=Path(folder)), \
+                    mock.patch.object(wl.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                wl.ssh(lab("aio"), lab("aio")["machines"][0], "true")
+            self.assertIn(option, run.call_args.args[0])
+
+    def test_verification_retries_until_wazuh_answers(self):
+        failed, passed = [("dashboard", False, "HTTP 503")], [("dashboard", True, "status green")]
+        for wait, results, code in ((600, [failed, failed, passed], 0), (0, [failed], 1)):
+            with mock.patch.object(wl, "verify_lab", side_effect=results) as verify, \
+                    mock.patch.object(wl.time, "sleep"), mock.patch("builtins.print"):
+                self.assertEqual(wl.print_verification(lab("aio"), wait=wait), code)
+            self.assertEqual(verify.call_count, len(results))
+
+    def test_windows_hypervisor(self):  # asks the host that runs the tests
+        self.assertIsInstance(wl.windows_hypervisor(), bool)
+        with mock.patch.object(wl, "WINDOWS", False):
+            self.assertFalse(wl.windows_hypervisor())
+
     def test_host_networks(self):  # the same
         self.assertTrue(wl.host_networks("libvirt"))
 

@@ -13,7 +13,7 @@ The default topology is `aio`. Use `distributed` when a lab needs the manager on
 
 | Topology | Machines | Default size |
 |---|---|---|
-| `aio` | `wazuh`: indexer, manager and dashboard | 4 CPUs, 8 GB |
+| `aio` | `wazuh`: indexer, manager and dashboard | 2 CPUs, 8 GB |
 | `distributed` | `manager`: manager | 2 CPUs, 4 GB |
 | | `indexer-dashboard`: indexer and dashboard | 4 CPUs, 8 GB |
 
@@ -87,9 +87,13 @@ Run `.\wazuh-lab.cmd` where this document says `./wazuh-lab`:
 .\wazuh-lab.cmd up demo
 ```
 
-VirtualBox is slower when Hyper-V is active, which WSL 2, Docker Desktop and some security features of Windows turn on.
+VirtualBox is slower when Hyper-V is active, which WSL 2, Docker Desktop and some security features of Windows turn
+on. It also has [a bug](https://github.com/VirtualBox/virtualbox/issues/1003) then that freezes the machines for
+minutes, so they get a spare virtual CPU, which Linux does not see, to work around it. They can still be unstable: in
+the tests, one crashed after 17 minutes. If a lab stops answering, power its machine off in VirtualBox, and run `start`
+again.
 
-Windows support is new: its unit tests passed on Windows, but no lab has been deployed from a Windows host yet.
+Windows support is new: only an `aio` lab of 5.0 has been deployed from a Windows host.
 
 ## Use
 
