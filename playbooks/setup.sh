@@ -17,8 +17,13 @@ if [ ! -e venv/ready ]; then
     python3 -m venv venv
     venv/bin/pip install --quiet --no-cache-dir 'ansible-core>=2.16,<2.21'
     # The collections that the 5.x playbooks name. They need the Windows one also for Linux hosts.
-    venv/bin/ansible-galaxy collection install -p venv/collections \
-        'community.general:>=10.0.0,<13.0.0' 'ansible.windows:>=2.0.0,<4.0.0' >/dev/null
+    install="venv/bin/ansible-galaxy collection install -p venv/collections"
+    if ! $install 'community.general:>=10.0.0,<13.0.0' 'ansible.windows:>=2.0.0,<4.0.0' >/dev/null; then
+        # Ansible Galaxy can be down for days. These are the repositories that it publishes them from.
+        echo "Ansible Galaxy did not answer, so the collections come from GitHub"
+        source=git+https://github.com/ansible-collections
+        $install "$source/community.general.git,12.6.8" "$source/ansible.windows.git,3.10.0" >/dev/null
+    fi
     touch venv/ready
 fi
 venv/bin/ansible --version | head -1
