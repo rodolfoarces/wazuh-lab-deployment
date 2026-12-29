@@ -164,15 +164,15 @@ A lab that already exists cannot get an agent: create another lab with `--agent`
 ### Scenarios
 
 A scenario prepares a lab for a use case, such as file integrity monitoring: after deploying Wazuh, `up` configures
-it, generates the events of the use case, and verifies that the findings arrive. The scenarios are in
-[wazuh-lab-scenario](https://github.com/rodolfoarces/wazuh-lab-scenario), which also explains how to write one. With a
-clone of it next to this repository:
+it, generates the events of the use case, and verifies that Wazuh detects them. The scenarios are in
+[wazuh-lab-scenario](https://github.com/rodolfoarces/wazuh-lab-scenario): use cases of the Proof of Concept guide, of
+the Wazuh blog, and custom ones. It also explains how to write one. With a clone of it next to this repository:
 
 ```bash
-./wazuh-lab up demo6 --scenario ../wazuh-lab-scenario/fim
+./wazuh-lab up demo6 --scenario ../wazuh-lab-scenario/poc/fim
 ```
 
-The scenario chooses the Wazuh version and the topology, unless you do, and adds the agent if it needs one. To
+The scenario chooses the Wazuh version, 5.x or 4.x, and the topology, unless you do, and adds the agent if it needs one. To
 generate the events again, and to check their findings:
 
 ```bash
