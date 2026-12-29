@@ -685,6 +685,8 @@ def ssh(lab, machine, command, stdin=None, terminal=False, check=True, capture=F
     arguments = ["ssh", "-i", str(machine_key(lab, machine)), "-o", "IdentitiesOnly=yes",
                  "-o", f"UserKnownHostsFile={known_hosts}",
                  "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR",
+                 # A machine that has just started can miss a connection. This only repeats connecting.
+                 "-o", "ConnectTimeout=15", "-o", "ConnectionAttempts=4",
                  "-o", "ServerAliveInterval=30", *(["-t"] if terminal else []),
                  f"vagrant@{machine['ip']}", command]
     if isinstance(stdin, bytes):
