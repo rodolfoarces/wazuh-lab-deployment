@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import ipaddress
+import json
 import os
 import subprocess
 import sys
@@ -23,6 +24,14 @@ NET = ipaddress.ip_network("10.77.1.0/24")
 
 def lab(topology, memory=(), ref="v5.0.0", agent=False):
     return wl.build_lab("demo", topology, NET, "box", ref, memory, agent=agent)
+
+
+def write_scenario(folder, settings=""):
+    defaults = {"format": "1", "name": '"test"', "title": '"Test"', "wazuh": '"5.0"'}
+    lines = [f"{key} = {value}" for key, value in defaults.items() if not settings.startswith(key)]
+    (folder / "scenario.toml").write_text("\n".join([*lines, settings]))
+    for step in wl.SCENARIO_STEPS:
+        (folder / f"{step}.yml").write_text("---\n")
 
 
 class LabTest(unittest.TestCase):
@@ -261,7 +270,8 @@ class LabTest(unittest.TestCase):
             secret = playbooks / "deployment-credentials/PASSWORD"
             secret.parent.mkdir(parents=True)
             secret.write_text("old")
-            with tarfile.open(fileobj=io.BytesIO(wl.pack(demo, playbooks))) as archive:
+            with tarfile.open(fileobj=io.BytesIO(wl.pack(
+                    demo, {"wazuh-ansible": playbooks, "playbooks": wl.REPO / "playbooks"}))) as archive:
                 modes = {e.name: e.mode for e in archive if e.isfile()}
             self.assertEqual(modes["keys/indexer-dashboard"], 0o600)
             self.assertEqual(modes["wazuh-ansible/deployment-credentials/PASSWORD"], 0o600)
@@ -663,6 +673,152 @@ Ethernet-Adapter Ethernet:
             del old["provider"]
             wl.save_lab(old)
             self.assertEqual(wl.load_lab("demo")["provider"], "libvirt")
+
+    def test_scenarios_are_checked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            with self.assertRaisesRegex(wl.LabError, "no scenario.toml"):
+                wl.read_scenario(folder)
+            write_scenario(folder)
+            self.assertEqual(wl.read_scenario(folder)["name"], "test")
+            for line, problem in (("format = 2", "format = 1"), ("format = ", "Could not read"),
+                                  ('format = 1\ntopologi = "aio"', "'topologi' is not a setting"),
+                                  ('format = 1\nagent = "yes"', "'agent' has the wrong type"),
+                                  ("format = 1", "'name' is missing")):
+                (folder / "scenario.toml").write_text(line)
+                with self.assertRaisesRegex(wl.LabError, problem):
+                    wl.read_scenario(folder)
+            for line, problem in (('wazuh = "latest"', "'wazuh' is not a version"),
+                                  ('topology = "big"', "'topology' is not one of")):
+                write_scenario(folder, line)
+                with self.assertRaisesRegex(wl.LabError, problem):
+                    wl.read_scenario(folder)
+            write_scenario(folder)
+            (folder / "verify.yml").unlink()
+            with self.assertRaisesRegex(wl.LabError, "verify.yml is missing"):
+                wl.read_scenario(folder)
+
+    def test_scenarios_choose_what_the_user_does_not(self):
+        scenario = {"name": "test", "wazuh": "5.0"}
+        self.assertEqual(wl.scenario_settings(scenario, None, None), ("aio", "v5.0.0"))
+        self.assertEqual(wl.scenario_settings(scenario, "distributed", "v5.0.3"),
+                         ("distributed", "v5.0.3"))
+        self.assertEqual(wl.scenario_settings(scenario, None, "main"), ("aio", "main"))
+        for ref in ("v4.14.12", "v5.1.0"):
+            with self.assertRaisesRegex(wl.LabError, "is for Wazuh 5.0"):
+                wl.scenario_settings(scenario, None, ref)
+        with mock.patch.object(wl, "resolve_version", return_value="v4.14.12") as resolve:
+            self.assertEqual(wl.scenario_settings({"name": "old", "wazuh": "4.14"}, None, None),
+                             ("aio", "v4.14.12"))
+            resolve.assert_called_once_with("4.14")
+        scenario["topology"] = "distributed"
+        self.assertEqual(wl.scenario_settings(scenario, None, None)[0], "distributed")
+        with self.assertRaisesRegex(wl.LabError, "needs the topology distributed"):
+            wl.scenario_settings(scenario, "aio", None)
+
+    def test_versions_match_whole_numbers(self):
+        self.assertTrue(wl.is_version("v5.0.0", "5"))
+        self.assertTrue(wl.is_version("v5.0.0", "5.0.0"))
+        self.assertFalse(wl.is_version("v4.14.1", "4.1"))
+
+    def test_scenario_inventory_is_the_same_for_every_topology(self):
+        with mock.patch.object(wl, "read_password", side_effect=lambda lab, key: key):
+            for ref in ("v5.0.0", "v4.14.12"):
+                for topology, other in (("aio", "wazuh"), ("distributed", "indexer-dashboard")):
+                    demo = lab(topology, ref=ref, agent=True)
+                    everything = wl.scenario_inventory(demo)["all"]
+                    groups = {name: list(group["hosts"])
+                              for name, group in everything["children"].items()}
+                    manager = wl.controller(demo)["name"]
+                    self.assertEqual(groups, {"wazuh_indexer": [other], "wazuh_manager": [manager],
+                                              "wazuh_dashboard": [other], "wazuh_agent": ["agent"]})
+                    self.assertEqual(everything["hosts"][manager]["ansible_connection"], "local")
+                    self.assertIn("/keys/agent",
+                                  everything["hosts"]["agent"]["ansible_ssh_private_key_file"])
+                    self.assertEqual(everything["vars"]["wazuh_indexer_url"],
+                                     f"https://{wl.component_ip(demo, 'indexer')}:9200")
+
+    def test_scenario_runs_after_the_deployment(self):
+        ran, failing = [], {"configure"}
+
+        def run(lab, name):
+            ran.append(name)
+            if name in failing:
+                raise wl.LabError("no")
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(wl, "LABS", Path(folder) / "labs"), \
+                mock.patch.object(wl, "require_host"), mock.patch("builtins.print"), \
+                mock.patch.object(wl, "host_networks", return_value=[]), \
+                mock.patch.object(wl, "check_memory"), mock.patch.object(wl, "fetch_ansible"), \
+                mock.patch.object(wl, "print_access"), mock.patch("sys.stderr"), \
+                mock.patch.object(wl, "print_verification", return_value=0) as wazuh, \
+                mock.patch.object(wl, "install_wazuh"), mock.patch.object(wl, "vagrant"), \
+                mock.patch.object(wl, "machine_states", side_effect=lambda lab: {
+                    m["name"]: "running" for m in lab["machines"]}), \
+                mock.patch.object(wl, "run_scenario", side_effect=run):
+            source = Path(folder) / "source"
+            source.mkdir()
+            write_scenario(source, "agent = true")
+            (source / ".git").mkdir()
+            (Path(folder) / "labs/demo/wazuh-ansible").mkdir(parents=True)
+            self.assertEqual(wl.main(["up", "demo", "--scenario", str(source)]), 1)
+            demo = wl.load_lab("demo")
+            self.assertEqual([m["name"] for m in demo["machines"]], ["wazuh", "agent"])
+            self.assertTrue(demo["deployed"])
+            self.assertFalse(demo["scenario"]["configured"])
+            copy = Path(folder) / "labs/demo/scenario"
+            self.assertTrue((copy / "configure.yml").is_file())
+            self.assertFalse((copy / ".git").exists())
+            self.assertEqual(wl.main(["simulate", "demo"]), 1)  # not before it is configured
+            self.assertEqual(ran, ["configure"])
+
+            failing.clear()
+            ran.clear()
+            wazuh.return_value = 1  # nor while Wazuh does not work
+            self.assertEqual(wl.main(["up", "demo"]), 1)
+            self.assertEqual(ran, [])
+            wazuh.return_value = 0
+            self.assertEqual(wl.main(["up", "demo"]), 0)
+            self.assertEqual(ran, ["configure", "simulate", "verify"])
+            wl.main(["up", "demo"])  # it only starts now
+            self.assertEqual(len(ran), 3)
+            wl.main(["simulate", "demo"])
+            wl.main(["verify", "demo"])
+            self.assertEqual(ran[3:], ["simulate", "verify"])
+            wl.main(["up", "demo", "--redeploy"])
+            self.assertEqual(ran[5:], ["configure", "simulate", "verify"])
+            self.assertEqual(wl.main(["up", "demo", "--scenario", str(source)]), 1)
+
+    def test_scenario_leaves_no_secrets_on_the_controller(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "read_password", return_value="secret"), \
+                mock.patch.object(wl, "ssh") as ssh, mock.patch("builtins.print"), \
+                mock.patch.object(wl, "ansible", side_effect=wl.LabError("no")) as ansible:
+            demo = {**lab("aio"), "scenario": {"title": "Test"}}
+            (Path(folder) / "demo/scenario").mkdir(parents=True)
+            write_scenario(Path(folder) / "demo/scenario")
+            with self.assertRaises(wl.LabError):
+                wl.run_scenario(demo, "verify")
+            ansible.assert_called_once_with(demo, "verify.yml", folder="scenario",
+                                            inventory="../inventory/inventory.json")
+            with tarfile.open(fileobj=io.BytesIO(ssh.call_args_list[0].kwargs["stdin"])) as archive:
+                self.assertIn("scenario/verify.yml", archive.getnames())
+                inventory = json.load(archive.extractfile("inventory/inventory.json"))
+            self.assertEqual(inventory["all"]["vars"]["wazuh_indexer_password"], "secret")
+            self.assertTrue(ssh.call_args_list[-1].args[2].endswith(
+                "rm -rf scenario playbooks inventory keys"))
+
+    def test_ansible_stays_only_for_a_scenario(self):
+        for scenario, removed in ((None, "rm -rf /home/vagrant/wazuh-lab"),
+                                  ({"title": "Test"}, "rm -rf wazuh-ansible playbooks keys")):
+            with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "ansible"), \
+                    mock.patch.object(wl, "ssh") as ssh, mock.patch.object(wl, "fetch_state"), \
+                    mock.patch("builtins.print"):
+                playbooks = Path(folder)
+                (playbooks / "roles/vars").mkdir(parents=True)
+                wl.install_wazuh({**lab("aio"), "scenario": scenario}, playbooks, use_cache=False)
+                self.assertTrue(ssh.call_args_list[-1].args[2].endswith(removed))
 
     def test_parse_states(self):
         text = "1,manager,provider-name,libvirt\n1,manager,state,shutoff\n1,,ui,info,x"

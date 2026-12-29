@@ -103,8 +103,8 @@ or KVM and libvirt. It also needs the Vagrant VMware Utility and the `vagrant-vm
 neither libvirt nor VirtualBox is installed, or with `up NAME --provider vmware_desktop`.
 
 > [!NOTE]
-> VMware support is experimental: only an `aio` lab of 5.0 and a distributed lab of 4.14 have been deployed,
-> from Windows with Workstation 26. `--agent`, `--expose` and VMware on Linux have not been tried.
+> VMware support is experimental: only `aio` labs of 5.0, one of them with `--agent`, and a distributed lab of 4.14 have been
+> deployed, from Windows with Workstation 26. `--expose` and VMware on Linux have not been tried.
 
 - On Windows, the utility may not find Workstation 26, and its installer then refuses to run. See
   [this issue](https://github.com/hashicorp/vagrant-vmware-desktop/issues/177).
@@ -160,6 +160,34 @@ For two machines:
 
 It works with both topologies and with 4.x and 5.x. `status` then also checks that the agent runs and is enrolled.
 A lab that already exists cannot get an agent: create another lab with `--agent`.
+
+### Scenarios
+
+A scenario prepares a lab for a use case, such as file integrity monitoring: after deploying Wazuh, `up` configures
+it, generates the events of the use case, and verifies that the findings arrive. The scenarios are in
+[wazuh-lab-scenario](https://github.com/rodolfoarces/wazuh-lab-scenario), which also explains how to write one. With a
+clone of it next to this repository:
+
+```bash
+./wazuh-lab up demo6 --scenario ../wazuh-lab-scenario/fim
+```
+
+The scenario chooses the Wazuh version and the topology, unless you do, and adds the agent if it needs one. To
+generate the events again, and to check their findings:
+
+```bash
+./wazuh-lab simulate demo6
+```
+
+```bash
+./wazuh-lab verify demo6
+```
+
+- `--scenario` takes a folder of this host. Its playbooks run inside the lab, as root and with the lab's passwords:
+  use scenarios that you trust.
+- The lab keeps a copy of the scenario, in the folder `scenario` of the lab, so later changes to the original do not
+  reach it.
+- A lab that already exists cannot get a scenario: create another one with `--scenario`.
 
 ### Connecting to the machines
 
@@ -274,6 +302,8 @@ undo changes made to the Wazuh configuration.
 | `list` | Lists the labs, and whether they are running or stopped |
 | `status NAME` | Shows the machines, and checks the indexer, the manager API and the dashboard |
 | `credentials NAME` | Prints the passwords |
+| `simulate NAME` | Generates the events of the lab's scenario again |
+| `verify NAME` | Checks that the findings of the last simulation arrived |
 | `ssh NAME [MACHINE]` | Opens a shell on a machine (default: the first one) |
 | `cache` | Lists the cached packages, or deletes them with `--clear` |
 | `stop NAME` | Shuts the machines down, keeping everything in them |
@@ -283,6 +313,7 @@ undo changes made to the Wazuh configuration.
 Options of `up` for a new lab:
 
 - `--agent` adds a machine with a Wazuh agent (see [Linux agent](#linux-agent)).
+- `--scenario FOLDER` prepares the lab for a use case (see [Scenarios](#scenarios)).
 - `--expose` lets other computers reach the lab (see
   [Reaching a lab from other computers](#reaching-a-lab-from-other-computers)).
 - `--memory 6144` sets the memory of every machine, and `--memory manager=2048` that of one.
@@ -313,6 +344,8 @@ machines.
    In a distributed lab it reaches the other machine over SSH.
 4. The passwords and the CA are copied to the lab's folder on this host. Ansible, the playbooks and the keys are
    then removed from the machine. If the deployment fails they stay, and running `up` again resumes it.
+5. In a lab with a scenario, Ansible stays on that machine. Each playbook of the scenario is copied there with the
+   keys and the passwords, which are removed when it ends.
 
 Labs run the playbooks of wazuh-ansible as they are:
 

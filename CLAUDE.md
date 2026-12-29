@@ -21,6 +21,10 @@ deployment works.
 Labs live outside the repository, in `~/.local/share/wazuh-lab/` (or `$WAZUH_LAB_HOME`): `labs/NAME/` holds
 `lab.json`, the `Vagrantfile`, a copy of wazuh-ansible, the passwords and the CA; `cache/` holds the Wazuh packages.
 
+The scenarios of `up --scenario FOLDER` are in another repository, `wazuh-lab-scenario`, whose README describes their
+format. `read_scenario` checks it, and `scenario_inventory` makes the groups and variables that their playbooks get:
+change them together with that README.
+
 ## Diagnosing the host
 
 Start with the tool's own check. It names what is missing and where to get it:
@@ -81,14 +85,17 @@ When the machines do not start on VirtualBox, the error ends with what `cleanup_
 On VMware (`vmware_desktop`), `vmrun list` shows the VMX files of the running machines, which are in the lab's
 `.vagrant/machines/MACHINE/vmware_desktop/`. The plugin works through the service `vagrant-vmware-utility`
 (`VagrantVMware` on Windows), on port 9922, with its log in `C:\ProgramData\HashiCorp\vagrant-vmware-desktop\logs` on
-Windows. It could not create networks with Workstation 26: see the README. Only an `aio` lab of 5.0 and a distributed
-lab of 4.14 have been deployed.
+Windows. It could not create networks with Workstation 26: see the README. Only `aio` labs of 5.0, also with `--agent`, and a
+distributed lab of 4.14 have been deployed.
 
 `up` and `start` keep no log unless they run with `--log FILE`. Ask for it when a deployment has to be diagnosed
 afterwards.
 
 A deployment that fails leaves Ansible and the playbooks on the controller machine, in `/home/vagrant/wazuh-lab`,
 and `./wazuh-lab up NAME` resumes it. Read the Ansible output before retrying: the failing task is usually the answer.
+
+A lab with a scenario keeps its copy in `labs/NAME/scenario`. `scenario.configured` in `lab.json` tells whether
+`configure.yml` finished: `up NAME` runs it again if not. `simulate NAME` and `verify NAME` run the other two.
 
 Ask before running anything slow or destructive:
 

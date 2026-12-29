@@ -25,6 +25,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -104,6 +105,10 @@ PLAYBOOKS_4 = {
 # The passwords of a 4.x lab. The 5.x playbooks generate their own, in files with these names.
 CREDENTIALS_4 = ("WAZUH_INDEXER_ADMIN_PASSWORD", "WAZUH_INDEXER_KIBANASERVER_PASSWORD",
                  "WAZUH_MANAGER_API_PASSWORD", "WAZUH_MANAGER_WUI_PASSWORD")
+SCENARIO_FORMAT = 1  # of scenario.toml
+# The playbooks of a scenario, in the order that `up` runs them, and what they do.
+SCENARIO_STEPS = {"configure": "Configuring", "simulate": "Simulating", "verify": "Verifying"}
+SSH_ARGS = f"-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={WORK}/known_hosts"
 
 
 class LabError(Exception):
@@ -372,20 +377,25 @@ def host_address():
         return probe.getsockname()[0]
 
 
+def connection(lab, machine):
+    """The variables with which Ansible, on the controller, reaches a machine."""
+    if machine == controller(lab):
+        return {"ansible_connection": "local"}
+    return {"ansible_ssh_private_key_file": f"{WORK}/keys/{machine['name']}"}
+
+
 def render_inventory(lab, host_addresses=()):
     groups = {}
     for machine in lab["machines"]:
-        connection = ("ansible_connection=local" if machine == controller(lab) else
-                      f"ansible_ssh_private_key_file={WORK}/keys/{machine['name']}")
+        [(key, value)] = connection(lab, machine).items()
         for group, host in machine["hosts"]:
             groups.setdefault(group, []).append(
-                f"{host} ansible_host={machine['ip']} private_ip={machine['ip']} {connection}")
+                f"{host} ansible_host={machine['ip']} private_ip={machine['ip']} {key}={value}")
     lines = []
     for group, hosts in groups.items():
         lines += [f"[{group}]", *hosts, ""]
     lines += ["[all:vars]", "ansible_user=vagrant",
-              "ansible_ssh_common_args='-o StrictHostKeyChecking=accept-new "
-              f"-o UserKnownHostsFile={WORK}/known_hosts'",
+              f"ansible_ssh_common_args='{SSH_ARGS}'",
               # For the certificates of a lab that other computers reach through this host.
               *([f"lab_host_addresses={json.dumps(list(host_addresses))}"] if host_addresses else []),
               ""]
@@ -427,6 +437,77 @@ def write_credentials(directory):
         if not path.is_file():
             path.touch(mode=0o600)
             write_text(path, generate_password() + "\n")
+
+
+# --- scenarios -------------------------------------------------------------------------------
+
+
+def read_scenario(folder):
+    """The checked contents of the scenario.toml of a scenario. Nothing of a scenario runs on this host."""
+    path = folder / "scenario.toml"
+    try:
+        scenario = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise LabError(f"{folder} is not a scenario: it has no scenario.toml")
+    except (OSError, ValueError) as error:
+        raise LabError(f"Could not read {path}: {error}")
+    if scenario.get("format") != SCENARIO_FORMAT:
+        raise LabError(f"{path}: this version of wazuh-lab reads scenarios with format = {SCENARIO_FORMAT}")
+    required = {"format": int, "name": str, "title": str, "wazuh": str}
+    known = {**required, "topology": str, "agent": bool, "guide": str}
+    problems = [f"'{key}' is missing" for key in required if key not in scenario]
+    problems += [f"'{key}' is not a setting" if key not in known else f"'{key}' has the wrong type"
+                 for key, value in scenario.items() if type(value) is not known.get(key)]
+    if not problems:
+        if not re.fullmatch(r"[45](\.\d+){0,2}", scenario["wazuh"]):
+            problems.append("'wazuh' is not a version such as 5, 5.0 or 5.0.0")
+        if scenario.get("topology", "aio") not in TOPOLOGIES:
+            problems.append(f"'topology' is not one of {', '.join(TOPOLOGIES)}")
+    problems += [f"the file {step}.yml is missing" for step in SCENARIO_STEPS
+                 if not (folder / f"{step}.yml").is_file()]
+    if problems:
+        raise LabError(f"{path}: {'; '.join(problems)}")
+    return scenario
+
+
+def is_version(ref, version):
+    """Whether a tag such as v5.0.0 is of a version such as 5.0."""
+    return f"{ref.removeprefix('v')}.".startswith(f"{version}.")
+
+
+def scenario_settings(scenario, topology, ref):
+    """The topology and the wazuh-ansible ref of a lab for a scenario. None stands for what the user did
+    not choose, and what they chose must suit the scenario."""
+    needed = scenario.get("topology")
+    if topology and needed and topology != needed:
+        raise LabError(f"The scenario '{scenario['name']}' needs the topology {needed}")
+    version = scenario["wazuh"]
+    if ref is None:
+        ref = DEFAULT_REF if is_version(DEFAULT_REF, version) else resolve_version(version)
+    # A branch does not tell its version, so it is up to who chooses it.
+    elif re.fullmatch(r"v\d+\.\d+\.\d+", ref) and not is_version(ref, version):
+        raise LabError(f"The scenario '{scenario['name']}' is for Wazuh {version}, not {ref}")
+    return topology or needed or "aio", ref
+
+
+def scenario_inventory(lab):
+    """The inventory of the playbooks of a scenario, which is the same for every topology and version: a
+    group for each component, and the addresses and passwords of Wazuh as variables."""
+    groups = {f"wazuh_{component}": {"hosts": {m["name"]: {} for m in lab["machines"]
+                                               if component in m["components"]}}
+              for component in COMPONENT_GROUPS}
+    return {"all": {
+        "hosts": {m["name"]: {"ansible_host": m["ip"], **connection(lab, m)} for m in lab["machines"]},
+        "children": groups,
+        "vars": {
+            "ansible_user": "vagrant", "ansible_ssh_common_args": SSH_ARGS,
+            "wazuh_indexer_url": f"https://{component_ip(lab, 'indexer')}:9200",
+            "wazuh_indexer_user": "admin",
+            "wazuh_indexer_password": read_password(lab, "WAZUH_INDEXER_ADMIN_PASSWORD"),
+            "wazuh_api_url": f"https://{component_ip(lab, 'manager')}:55000",
+            "wazuh_api_user": "wazuh",
+            "wazuh_api_password": read_password(lab, "WAZUH_MANAGER_API_PASSWORD"),
+            "wazuh_dashboard_url": f"https://{component_ip(lab, 'dashboard')}"}}}
 
 
 # --- package cache ---------------------------------------------------------------------------
@@ -724,20 +805,28 @@ def remove_packages(lab, files, folder):
         ssh(lab, machine, shlex.join(["sudo", "rm", "-f", *paths]))
 
 
-def pack(lab, playbooks):
-    """What the controller needs: wazuh-ansible, the playbooks of this tool, and the SSH keys."""
+def pack(lab, folders):
+    """What the controller needs: folders of this host, by their name there, and the SSH keys."""
     def private(entry):
         entry.mode = 0o700 if entry.isdir() else 0o600
         return entry
 
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
-        archive.add(playbooks, "wazuh-ansible", filter=private)
-        archive.add(REPO / "playbooks", "playbooks", filter=private)
+        for name, folder in folders.items():
+            archive.add(folder, name, filter=private)
         for machine in lab["machines"]:
             if machine != controller(lab):
                 archive.add(machine_key(lab, machine), f"keys/{machine['name']}", filter=private)
     return buffer.getvalue()
+
+
+def set_up_ansible(lab, folders):
+    """Copy the folders and the keys to the controller, and install Ansible there if it is missing."""
+    machine = controller(lab)
+    ssh(lab, machine, f"mkdir -p -m 700 {WORK} && cd {WORK} && rm -rf {' '.join(folders)} keys "
+                      "&& tar -xf -", stdin=pack(lab, folders))
+    ssh(lab, machine, f"bash {WORK}/playbooks/setup.sh {WORK}")
 
 
 def unpack_state(content, playbooks):
@@ -759,9 +848,9 @@ def fetch_state(lab, playbooks):
         unpack_state(result.stdout, playbooks)
 
 
-def ansible(lab, *arguments):
-    command = shlex.join(["../venv/bin/ansible-playbook", "-i", "inventory.ini", *arguments])
-    result = ssh(lab, controller(lab), f"cd {WORK}/wazuh-ansible && export LC_ALL=C.UTF-8 "
+def ansible(lab, *arguments, folder="wazuh-ansible", inventory="inventory.ini"):
+    command = shlex.join(["../venv/bin/ansible-playbook", "-i", inventory, *arguments])
+    result = ssh(lab, controller(lab), f"cd {WORK}/{folder} && export LC_ALL=C.UTF-8 "
                  f"ANSIBLE_COLLECTIONS_PATH={WORK}/venv/collections && {command}",
                  terminal=sys.stdin.isatty() and sys.stdout.isatty(), check=False)
     if result.returncode:
@@ -820,9 +909,8 @@ def install_wazuh(lab, playbooks, use_cache=True):
     write_text(playbooks / "inventory.ini", render_inventory(lab, filter(None, exposed_at)))
 
     step(f"Setting up Ansible on {machine['name']}")
-    ssh(lab, machine, f"mkdir -p -m 700 {WORK} && cd {WORK} && rm -rf wazuh-ansible playbooks keys "
-                      "&& tar -xf -", stdin=pack(lab, playbooks))
-    ssh(lab, machine, f"bash {WORK}/playbooks/setup.sh {WORK}")
+    folders = {"wazuh-ansible": playbooks, "playbooks": REPO / "playbooks"}
+    set_up_ansible(lab, folders)
 
     step("Installing Wazuh")
     try:
@@ -834,9 +922,48 @@ def install_wazuh(lab, playbooks, use_cache=True):
                     f"wazuh_enrollment_token_address={component_ip(lab, 'manager')}")
     finally:
         fetch_state(lab, playbooks)
-    ssh(lab, machine, f"rm -rf {WORK}")
+    # A scenario uses Ansible again. What holds passwords or keys goes in any case.
+    ssh(lab, machine, f"cd {WORK} && rm -rf {' '.join(folders)} keys" if lab.get("scenario")
+        else f"rm -rf {WORK}")
     if files:
         remove_packages(lab, files, folder)
+
+
+def run_scenario(lab, name):
+    """Run a playbook of the lab's scenario, from the copy that the lab keeps."""
+    step(f"{SCENARIO_STEPS[name]} the scenario: {lab['scenario']['title']}")
+    with tempfile.TemporaryDirectory() as folder:
+        write_text(Path(folder) / "inventory.json", json.dumps(scenario_inventory(lab)))
+        folders = {"scenario": lab_dir(lab["name"]) / "scenario", "playbooks": REPO / "playbooks",
+                   "inventory": Path(folder)}
+        try:
+            set_up_ansible(lab, folders)
+            ansible(lab, f"{name}.yml", folder="scenario", inventory="../inventory/inventory.json")
+        finally:
+            ssh(lab, controller(lab), f"cd {WORK} && rm -rf {' '.join(folders)} keys", check=False)
+
+
+def set_up_scenario(lab, code):
+    """After Wazuh was checked, with the exit code `code`: configure the lab's scenario, run it and check
+    what it found, unless that was done before."""
+    scenario = lab.get("scenario")
+    if not scenario or scenario["configured"]:
+        return code
+    if code:
+        print(f"\nThe scenario was not configured, because Wazuh does not work yet. Run "
+              f"'wazuh-lab up {lab['name']}' to try again")
+        return code
+    for name in SCENARIO_STEPS:
+        command = "up" if name == "configure" else name
+        try:
+            run_scenario(lab, name)
+        except LabError as error:
+            raise LabError(f"{error}. Wazuh is deployed, but the scenario did not finish: run "
+                           f"'wazuh-lab {command} {lab['name']}' to try again")
+        if name == "configure":
+            scenario["configured"] = True
+            save_lab(lab)
+    return 0
 
 
 def machine_states(lab):
@@ -1154,26 +1281,37 @@ def cmd_up(args):
         require_host(lab["provider"])
         if any(v is not None for v in (args.topology, args.subnet, args.box, args.ref,
                                          args.wazuh, args.provider)) \
-                or args.memory or args.agent or args.expose:
+                or args.memory or args.agent or args.expose or args.scenario:
             raise LabError(f"The lab '{args.name}' already exists, so its settings cannot change. "
                            "Run 'up' without options to resume it, or destroy it first")
         if lab.get("deployed") and not args.redeploy:
             print(f"'{args.name}' is already deployed. Starting it, without running the playbooks: "
                   "they could undo changes made to it (use --redeploy to run them)")
-            return cmd_start(args)
+            return set_up_scenario(lab, cmd_start(args))
     else:
         provider = args.provider or default_provider()
         require_host(provider)
-        ref = args.ref or (resolve_version(args.wazuh) if args.wazuh else DEFAULT_REF)
-        lab = build_lab(args.name, args.topology or "aio",
+        scenario = read_scenario(args.scenario) if args.scenario else None
+        topology, agent = args.topology or "aio", args.agent
+        ref = args.ref or (resolve_version(args.wazuh) if args.wazuh else None)
+        if scenario:
+            topology, ref = scenario_settings(scenario, args.topology, ref)
+            agent = agent or scenario.get("agent", False)
+        ref = ref or DEFAULT_REF
+        lab = build_lab(args.name, topology,
                         pick_subnet(args.subnet, all_labs(), host_networks(provider), provider),
-                        args.box or DEFAULT_BOXES[provider], ref, args.memory, provider, args.agent)
+                        args.box or DEFAULT_BOXES[provider], ref, args.memory, provider, agent)
         if args.expose:
             reserved = {port["host"] for other in all_labs() for port in forwarded_ports(other)}
             expose(lab, lambda first: free_port(first, reserved, port_is_free))
         check_memory(lab, args.force, states={})  # before anything of the lab exists
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         shutil.copy(REPO / "templates/Vagrantfile", base / "Vagrantfile")
+        if scenario:  # a copy, so that the lab does not change when the scenario does
+            shutil.copytree(args.scenario, base / "scenario", dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            lab["scenario"] = {**{key: scenario.get(key) for key in ("name", "title", "guide")},
+                               "source": str(args.scenario.resolve()), "configured": False}
         save_lab(lab)
 
     playbooks = base / "wazuh-ansible"
@@ -1189,6 +1327,9 @@ def cmd_up(args):
     step(f"Starting {len(lab['machines'])} machine(s)")
     start_machines(lab)
 
+    if lab.get("scenario"):  # the playbooks can undo what it configured
+        lab["scenario"]["configured"] = False
+        save_lab(lab)
     try:
         install_wazuh(lab, playbooks, use_cache=not args.no_cache)
     except LabError as error:
@@ -1199,8 +1340,10 @@ def cmd_up(args):
 
     step("Checking Wazuh")
     code = print_verification(lab, wait=120)
-    print_access(lab)
-    return code
+    try:
+        return set_up_scenario(lab, code)
+    finally:
+        print_access(lab)
 
 
 def print_verification(lab, wait=0):
@@ -1223,6 +1366,9 @@ def print_access(lab):
         print(f"SSH:        wazuh-lab ssh {lab['name']} {machine['name']}")
     for port in forwarded_ports(lab):
         print(f"Exposed:    port {port['host']} of this host is the {port['name']}")
+    if scenario := lab.get("scenario"):
+        print(f"Scenario:   {scenario['title']}" + (f", {scenario['guide']}" if scenario["guide"] else ""))
+        print(f"            wazuh-lab simulate {lab['name']}, and then wazuh-lab verify {lab['name']}")
 
 
 def describe_state(lab, running):
@@ -1272,6 +1418,20 @@ def cmd_credentials(args):
     lab = load_lab(args.name)
     print(f"Dashboard and indexer:  admin / {read_password(lab, 'WAZUH_INDEXER_ADMIN_PASSWORD')}")
     print(f"Manager API:            wazuh / {read_password(lab, 'WAZUH_MANAGER_API_PASSWORD')}")
+
+
+def cmd_scenario(args):
+    lab = load_lab(args.name)
+    if not lab.get("scenario"):
+        raise LabError(f"'{lab['name']}' has no scenario. Create another lab with: "
+                       "wazuh-lab up NAME --scenario FOLDER")
+    if not lab["scenario"]["configured"]:
+        raise LabError(f"The scenario of '{lab['name']}' is not configured yet. "
+                       f"Run: wazuh-lab up {lab['name']}")
+    states = machine_states(lab)
+    if any(states.get(m["name"]) != "running" for m in lab["machines"]):
+        raise LabError(f"'{lab['name']}' is not running. Run: wazuh-lab start {lab['name']}")
+    run_scenario(lab, args.command)
 
 
 def cmd_ssh(args):
@@ -1347,6 +1507,9 @@ def build_parser():
     up.add_argument("--expose", action="store_true",
                     help="let other computers reach the dashboard, the manager API, the indexer API "
                          "and the agent ports, through ports of this host")
+    up.add_argument("--scenario", type=Path, metavar="FOLDER",
+                    help="after deploying Wazuh, configure a use case, simulate its events and verify "
+                         "its findings. The scenario chooses the version, the topology and the agent")
     up.add_argument("--memory", type=memory_override, action="append", default=[],
                     metavar="[MACHINE=]MB", help="memory of every machine, or of one (repeatable)")
     up.add_argument("--subnet", type=subnet_argument,
@@ -1371,6 +1534,8 @@ def build_parser():
         "--clear", action="store_true", help="delete them; the next lab downloads its own again")
     command("status", cmd_status, "Show the machines of a lab, and check Wazuh")
     command("credentials", cmd_credentials, "Print the passwords of a lab")
+    command("simulate", cmd_scenario, "Generate the events of the lab's scenario again")
+    command("verify", cmd_scenario, "Check that the findings of the last simulation arrived")
     command("ssh", cmd_ssh, "Open a shell on a machine").add_argument("machine", nargs="?")
     command("stop", cmd_stop, "Shut the machines down, keeping everything in them")
     start = command("start", cmd_start, "Start a stopped lab as it was")
