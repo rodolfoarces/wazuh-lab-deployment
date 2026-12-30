@@ -172,22 +172,27 @@ the Wazuh blog, and custom ones. It also explains how to write one. With a clone
 ./wazuh-lab up demo6 --scenario ../wazuh-lab-scenario/poc/fim
 ```
 
-The scenario chooses the Wazuh version, 5.x or 4.x, and the topology, unless you do, and adds the agent if it needs one. To
-generate the events again, and to check their findings:
+The scenario chooses the Wazuh version, 5.x or 4.x, and the topology, unless you do, and adds the agent if it needs one.
+
+Any lab that is running can also generate the events of a scenario, whatever it was created with. Name the scenario to
+send its events, and then to check their findings:
 
 ```bash
-./wazuh-lab simulate demo6
+./wazuh-lab simulate web-attacks
 ```
 
 ```bash
-./wazuh-lab verify demo6
+./wazuh-lab verify web-attacks
 ```
 
-- `--scenario` takes a folder of this host. Its playbooks run inside the lab, as root and with the lab's passwords:
-  use scenarios that you trust.
-- The lab keeps a copy of the scenario, in the folder `scenario` of the lab, so later changes to the original do not
-  reach it.
-- A lab that already exists cannot get a scenario: create another one with `--scenario`.
+- `simulate` runs on every running lab, and `verify` on those that have the scenario. `--lab demo6` chooses one.
+- The first time that a lab simulates a scenario, `simulate` configures it, which changes its Wazuh and its machines. It
+  skips the labs that do not suit the scenario: those of another version or topology, or without the agent it needs.
+- The name is that of a folder in a clone of wazuh-lab-scenario next to this repository, or in `$WAZUH_LAB_SCENARIOS`.
+  Its start is enough if no other scenario has it, and `poc/fim` tells apart two with the same name. The folder of a
+  scenario works too.
+- The playbooks of a scenario run inside the lab, as root and with the lab's passwords: use scenarios that you trust.
+- The lab keeps a copy of each scenario, so later changes to the original do not reach it.
 
 ### Connecting to the machines
 
@@ -302,8 +307,8 @@ undo changes made to the Wazuh configuration.
 | `list` | Lists the labs, and whether they are running or stopped |
 | `status NAME` | Shows the machines, and checks the indexer, the manager API and the dashboard |
 | `credentials NAME` | Prints the passwords |
-| `simulate NAME` | Generates the events of the lab's scenario again |
-| `verify NAME` | Checks that the findings of the last simulation arrived |
+| `simulate SCENARIO` | Generates the events of a scenario on the running labs, or on one with `--lab NAME` |
+| `verify SCENARIO` | Checks that the findings of its last simulation arrived. Also takes `--lab NAME` |
 | `ssh NAME [MACHINE]` | Opens a shell on a machine (default: the first one) |
 | `cache` | Lists the cached packages, or deletes them with `--clear` |
 | `stop NAME` | Shuts the machines down, keeping everything in them |

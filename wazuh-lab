@@ -38,6 +38,8 @@ HOME = Path(os.environ.get("WAZUH_LAB_HOME")
                 Path.home() / ".local/share/wazuh-lab"))
 LABS = HOME / "labs"
 CACHE = HOME / "cache"
+# Where `simulate` looks for a scenario by its name: a clone of wazuh-lab-scenario.
+SCENARIOS = Path(os.environ.get("WAZUH_LAB_SCENARIOS") or REPO.parent / "wazuh-lab-scenario")
 WORK = "/home/vagrant/wazuh-lab"  # on the machine that runs Ansible, during a deployment
 
 DEFAULT_REF = "v5.0.0"
@@ -459,6 +461,8 @@ def read_scenario(folder):
     problems += [f"'{key}' is not a setting" if key not in known else f"'{key}' has the wrong type"
                  for key, value in scenario.items() if type(value) is not known.get(key)]
     if not problems:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", scenario["name"]):  # also that of a folder in the lab
+            problems.append("'name' has more than lower case letters, digits and hyphens")
         if not re.fullmatch(r"[45](\.\d+){0,2}", scenario["wazuh"]):
             problems.append("'wazuh' is not a version such as 5, 5.0 or 5.0.0")
         if scenario.get("topology", "aio") not in TOPOLOGIES:
@@ -488,6 +492,72 @@ def scenario_settings(scenario, topology, ref):
     elif re.fullmatch(r"v\d+\.\d+\.\d+", ref) and not is_version(ref, version):
         raise LabError(f"The scenario '{scenario['name']}' is for Wazuh {version}, not {ref}")
     return topology or needed or "aio", ref
+
+
+def find_scenario(text):
+    """The folder of a scenario: `text` is the folder itself, or the name of one in SCENARIOS, whose start
+    is enough when no other name has it."""
+    if (Path(text) / "scenario.toml").is_file():
+        return Path(text)
+    known = {path.parent.relative_to(SCENARIOS).as_posix(): path.parent
+             for path in sorted(SCENARIOS.glob("*/*/scenario.toml"))}
+    for matches in (lambda name: text in (name, name.split("/")[1]),
+                    lambda name: text and (name.startswith(text) or name.split("/")[1].startswith(text))):
+        found = [name for name in known if matches(name)]
+        if len(found) == 1:
+            return known[found[0]]
+        if found:
+            raise LabError(f"'{text}' can be any of these scenarios: {', '.join(found)}")
+    if text and (LABS / text / "lab.json").is_file():
+        raise LabError(f"'{text}' is a lab, and this command takes a scenario. For only that lab, add: "
+                       f"--lab {text}")
+    raise LabError(f"There is no scenario '{text}' in {SCENARIOS}"
+                   + (f", which has: {', '.join(known)}" if known else
+                      ". Clone wazuh-lab-scenario there, set WAZUH_LAB_SCENARIOS, or use the folder of one"))
+
+
+def lab_scenarios(lab):
+    """The scenarios of a lab by name: the one of `up --scenario`, and those that `simulate` added."""
+    first = [lab["scenario"]] if lab.get("scenario") else []
+    return {scenario["name"]: scenario for scenario in [*lab.get("added_scenarios", []), *first]}
+
+
+def scenario_folder(lab, scenario):
+    """The copy of a scenario that a lab keeps."""
+    base = lab_dir(lab["name"])
+    return base / "scenario" if scenario is lab.get("scenario") else base / "scenarios" / scenario["name"]
+
+
+def copy_scenario(source, target):
+    """A copy, so that the lab does not change when the scenario does."""
+    shutil.copytree(source, target, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(".git", "__pycache__"))
+
+
+def scenario_record(scenario, source):
+    """What lab.json keeps of a scenario."""
+    return {**{key: scenario.get(key) for key in ("name", "title", "guide")},
+            "source": str(source.resolve()), "configured": False}
+
+
+def check_scenario_suits(lab, scenario):
+    """Raise a LabError if a scenario cannot run on a lab that exists."""
+    scenario_settings(scenario, lab["topology"], lab["ansible_ref"])
+    if scenario.get("agent") and not agent_machine(lab):
+        raise LabError(f"The scenario '{scenario['name']}' needs a lab created with --agent")
+
+
+def add_scenario(lab, scenario, source):
+    """Give a lab another scenario, or a new copy of one that was not configured."""
+    target = lab_dir(lab["name"]) / "scenarios" / scenario["name"]
+    if target.exists():
+        shutil.rmtree(target, onexc=make_writable)
+    copy_scenario(source, target)
+    record = scenario_record(scenario, source)
+    others = [each for each in lab.get("added_scenarios", []) if each["name"] != scenario["name"]]
+    lab["added_scenarios"] = [*others, record]
+    save_lab(lab)
+    return record
 
 
 def scenario_inventory(lab):
@@ -929,18 +999,21 @@ def install_wazuh(lab, playbooks, use_cache=True):
         remove_packages(lab, files, folder)
 
 
-def run_scenario(lab, name):
-    """Run a playbook of the lab's scenario, from the copy that the lab keeps."""
-    step(f"{SCENARIO_STEPS[name]} the scenario: {lab['scenario']['title']}")
+def run_scenario(lab, scenario, name):
+    """Run a playbook of a scenario of the lab, from the copy that the lab keeps."""
+    step(f"{SCENARIO_STEPS[name]} the scenario on {lab['name']}: {scenario['title']}")
     with tempfile.TemporaryDirectory() as folder:
         write_text(Path(folder) / "inventory.json", json.dumps(scenario_inventory(lab)))
-        folders = {"scenario": lab_dir(lab["name"]) / "scenario", "playbooks": REPO / "playbooks",
+        folders = {"scenario": scenario_folder(lab, scenario), "playbooks": REPO / "playbooks",
                    "inventory": Path(folder)}
         try:
             set_up_ansible(lab, folders)
             ansible(lab, f"{name}.yml", folder="scenario", inventory="../inventory/inventory.json")
         finally:
             ssh(lab, controller(lab), f"cd {WORK} && rm -rf {' '.join(folders)} keys", check=False)
+    if name == "configure":
+        scenario["configured"] = True
+        save_lab(lab)
 
 
 def set_up_scenario(lab, code):
@@ -954,15 +1027,13 @@ def set_up_scenario(lab, code):
               f"'wazuh-lab up {lab['name']}' to try again")
         return code
     for name in SCENARIO_STEPS:
-        command = "up" if name == "configure" else name
+        command = (f"up {lab['name']}" if name == "configure" else
+                   f"{name} {scenario['name']} --lab {lab['name']}")
         try:
-            run_scenario(lab, name)
+            run_scenario(lab, scenario, name)
         except LabError as error:
             raise LabError(f"{error}. Wazuh is deployed, but the scenario did not finish: run "
-                           f"'wazuh-lab {command} {lab['name']}' to try again")
-        if name == "configure":
-            scenario["configured"] = True
-            save_lab(lab)
+                           f"'wazuh-lab {command}' to try again")
     return 0
 
 
@@ -1307,11 +1378,9 @@ def cmd_up(args):
         check_memory(lab, args.force, states={})  # before anything of the lab exists
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         shutil.copy(REPO / "templates/Vagrantfile", base / "Vagrantfile")
-        if scenario:  # a copy, so that the lab does not change when the scenario does
-            shutil.copytree(args.scenario, base / "scenario", dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns(".git", "__pycache__"))
-            lab["scenario"] = {**{key: scenario.get(key) for key in ("name", "title", "guide")},
-                               "source": str(args.scenario.resolve()), "configured": False}
+        if scenario:
+            copy_scenario(args.scenario, base / "scenario")
+            lab["scenario"] = scenario_record(scenario, args.scenario)
         save_lab(lab)
 
     playbooks = base / "wazuh-ansible"
@@ -1327,9 +1396,9 @@ def cmd_up(args):
     step(f"Starting {len(lab['machines'])} machine(s)")
     start_machines(lab)
 
-    if lab.get("scenario"):  # the playbooks can undo what it configured
-        lab["scenario"]["configured"] = False
-        save_lab(lab)
+    for scenario in lab_scenarios(lab).values():  # the playbooks can undo what they configured
+        scenario["configured"] = False
+    save_lab(lab)
     try:
         install_wazuh(lab, playbooks, use_cache=not args.no_cache)
     except LabError as error:
@@ -1366,9 +1435,9 @@ def print_access(lab):
         print(f"SSH:        wazuh-lab ssh {lab['name']} {machine['name']}")
     for port in forwarded_ports(lab):
         print(f"Exposed:    port {port['host']} of this host is the {port['name']}")
-    if scenario := lab.get("scenario"):
+    for name, scenario in lab_scenarios(lab).items():
         print(f"Scenario:   {scenario['title']}" + (f", {scenario['guide']}" if scenario["guide"] else ""))
-        print(f"            wazuh-lab simulate {lab['name']}, and then wazuh-lab verify {lab['name']}")
+        print(f"            wazuh-lab simulate {name}, and then wazuh-lab verify {name}")
 
 
 def describe_state(lab, running):
@@ -1420,18 +1489,83 @@ def cmd_credentials(args):
     print(f"Manager API:            wazuh / {read_password(lab, 'WAZUH_MANAGER_API_PASSWORD')}")
 
 
-def cmd_scenario(args):
-    lab = load_lab(args.name)
-    if not lab.get("scenario"):
-        raise LabError(f"'{lab['name']}' has no scenario. Create another lab with: "
-                       "wazuh-lab up NAME --scenario FOLDER")
-    if not lab["scenario"]["configured"]:
-        raise LabError(f"The scenario of '{lab['name']}' is not configured yet. "
-                       f"Run: wazuh-lab up {lab['name']}")
-    states = machine_states(lab)
-    if any(states.get(m["name"]) != "running" for m in lab["machines"]):
-        raise LabError(f"'{lab['name']}' is not running. Run: wazuh-lab start {lab['name']}")
-    run_scenario(lab, args.command)
+def running_labs(name=None):
+    """The deployed labs that run, or only the one named `name`, which has to."""
+    labs = [load_lab(name)] if name else all_labs()
+    running = [machine for provider in {lab["provider"] for lab in labs}
+               for machine in running_machines(provider)]
+    found = [lab for lab in labs if lab.get("deployed") and describe_state(lab, running) == "running"]
+    if name and not found:
+        command = "start" if labs[0].get("deployed") else "up"
+        raise LabError(f"'{name}' is not running. Run: wazuh-lab {command} {name}")
+    if not found:
+        raise LabError("No lab is running. See: wazuh-lab list")
+    return found
+
+
+def on_each_lab(labs, function):
+    """Call the function with every lab, also after one fails, and then report the failures."""
+    problems = []
+    for lab in labs:
+        try:
+            function(lab)
+        except LabError as error:
+            problems.append(f"{lab['name']}: {error}")
+    if problems:
+        raise LabError("\n".join(problems))
+
+
+def cmd_simulate(args):
+    """Generate the events of a scenario. A lab that does not have it is configured for it before."""
+    labs = running_labs(args.lab)
+    having = [lab for lab in labs if args.scenario in lab_scenarios(lab)]
+    # A lab keeps using its own copy, so the folder of the scenario is only needed for the others.
+    name, source = args.scenario, None
+    if len(having) < len(labs) or not all(lab_scenarios(lab)[name]["configured"] for lab in having):
+        try:
+            source = find_scenario(args.scenario)
+            scenario = read_scenario(source)
+            name = scenario["name"]
+        except LabError:
+            if not having:
+                raise
+            labs = having
+    ready = []
+    for lab in labs:
+        if name not in lab_scenarios(lab):
+            try:
+                check_scenario_suits(lab, scenario)
+            except LabError as error:
+                if len(labs) == 1:
+                    raise
+                print(f"Skipping {lab['name']}: {error}")
+                continue
+        ready.append(lab)
+    if not ready:
+        raise LabError(f"No running lab can use the scenario '{name}'")
+
+    def simulate(lab):
+        record = lab_scenarios(lab).get(name)
+        if source and (not record or not record["configured"] and record is not lab.get("scenario")):
+            record = add_scenario(lab, scenario, source)
+        if not record["configured"]:
+            run_scenario(lab, record, "configure")
+        run_scenario(lab, record, "simulate")
+
+    on_each_lab(ready, simulate)
+    print(f"\nTo check what Wazuh found: wazuh-lab verify {name}" + (f" --lab {args.lab}" if args.lab else ""))
+
+
+def cmd_verify(args):
+    """Check the last simulation of a scenario, on the labs that have it."""
+    labs, name = running_labs(args.lab), args.scenario
+    if not any(name in lab_scenarios(lab) for lab in labs):
+        name = read_scenario(find_scenario(name))["name"]
+    having = [lab for lab in labs if lab_scenarios(lab).get(name, {}).get("configured")]
+    if not having:
+        raise LabError(f"The scenario '{name}' was not simulated on "
+                       f"{args.lab or 'any running lab'}. Run: wazuh-lab simulate {name}")
+    on_each_lab(having, lambda lab: run_scenario(lab, lab_scenarios(lab)[name], "verify"))
 
 
 def cmd_ssh(args):
@@ -1534,8 +1668,14 @@ def build_parser():
         "--clear", action="store_true", help="delete them; the next lab downloads its own again")
     command("status", cmd_status, "Show the machines of a lab, and check Wazuh")
     command("credentials", cmd_credentials, "Print the passwords of a lab")
-    command("simulate", cmd_scenario, "Generate the events of the lab's scenario again")
-    command("verify", cmd_scenario, "Check that the findings of the last simulation arrived")
+    for name, function, text in (
+            ("simulate", cmd_simulate, "Generate the events of a scenario on the running labs. A lab that "
+                                       "does not have the scenario is configured for it first"),
+            ("verify", cmd_verify, "Check that the findings of the last simulation of a scenario arrived")):
+        scenario = command(name, function, text, lab=False)
+        scenario.add_argument("scenario", metavar="SCENARIO",
+                              help=f"its name in {SCENARIOS}, such as fim, or its folder")
+        scenario.add_argument("--lab", type=valid_name, metavar="NAME", help="only on this lab")
     command("ssh", cmd_ssh, "Open a shell on a machine").add_argument("machine", nargs="?")
     command("stop", cmd_stop, "Shut the machines down, keeping everything in them")
     start = command("start", cmd_start, "Start a stopped lab as it was")

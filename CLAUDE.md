@@ -21,9 +21,9 @@ deployment works.
 Labs live outside the repository, in `~/.local/share/wazuh-lab/` (or `$WAZUH_LAB_HOME`): `labs/NAME/` holds
 `lab.json`, the `Vagrantfile`, a copy of wazuh-ansible, the passwords and the CA; `cache/` holds the Wazuh packages.
 
-The scenarios of `up --scenario FOLDER` are in another repository, `wazuh-lab-scenario`, whose README describes their
-format. `read_scenario` checks it, and `scenario_inventory` makes the groups and variables that their playbooks get:
-change them together with that README.
+The scenarios of `up --scenario FOLDER` and `simulate SCENARIO` are in another repository, `wazuh-lab-scenario`, whose
+README describes their format. `read_scenario` checks it, and `scenario_inventory` makes the groups and variables that
+their playbooks get: change them together with that README.
 
 ## Diagnosing the host
 
@@ -94,13 +94,16 @@ afterwards.
 A deployment that fails leaves Ansible and the playbooks on the controller machine, in `/home/vagrant/wazuh-lab`,
 and `./wazuh-lab up NAME` resumes it. Read the Ansible output before retrying: the failing task is usually the answer.
 
-A lab with a scenario keeps its copy in `labs/NAME/scenario`. `scenario.configured` in `lab.json` tells whether
-`configure.yml` finished: `up NAME` runs it again if not. `simulate NAME` and `verify NAME` run the other two.
+A lab created with `--scenario` keeps its copy in `labs/NAME/scenario`, and those that `simulate SCENARIO` added are in
+`labs/NAME/scenarios/`. In `lab.json` they are `scenario` and `added_scenarios`, and `configured` tells whether
+`configure.yml` finished: `simulate` runs it again if not, and `up NAME` does for the first one. `simulate SCENARIO` and
+`verify SCENARIO` run the other two playbooks, on every running lab or on that of `--lab NAME`.
 
 Ask before running anything slow or destructive:
 
 - `up` needs 8 GB of free memory, about 10 minutes and 1 to 2 GB of downloads.
 - `destroy` and `cache --clear` delete data. Never delete a lab's folder by hand: `destroy` also removes the machines.
+- `simulate SCENARIO` configures every running lab that suits the scenario: use `--lab NAME` for only one.
 - `up NAME --redeploy` can undo changes made to the Wazuh configuration.
 
 ## Improving the tool

@@ -689,7 +689,8 @@ Ethernet-Adapter Ethernet:
                 with self.assertRaisesRegex(wl.LabError, problem):
                     wl.read_scenario(folder)
             for line, problem in (('wazuh = "latest"', "'wazuh' is not a version"),
-                                  ('topology = "big"', "'topology' is not one of")):
+                                  ('topology = "big"', "'topology' is not one of"),
+                                  ('name = "../labs"', "'name' has more than")):
                 write_scenario(folder, line)
                 with self.assertRaisesRegex(wl.LabError, problem):
                     wl.read_scenario(folder)
@@ -741,10 +742,13 @@ Ethernet-Adapter Ethernet:
     def test_scenario_runs_after_the_deployment(self):
         ran, failing = [], {"configure"}
 
-        def run(lab, name):
+        def run(lab, scenario, name):
             ran.append(name)
             if name in failing:
                 raise wl.LabError("no")
+            if name == "configure":
+                scenario["configured"] = True
+                wl.save_lab(lab)
 
         with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.object(wl, "LABS", Path(folder) / "labs"), \
@@ -770,7 +774,6 @@ Ethernet-Adapter Ethernet:
             copy = Path(folder) / "labs/demo/scenario"
             self.assertTrue((copy / "configure.yml").is_file())
             self.assertFalse((copy / ".git").exists())
-            self.assertEqual(wl.main(["simulate", "demo"]), 1)  # not before it is configured
             self.assertEqual(ran, ["configure"])
 
             failing.clear()
@@ -783,23 +786,118 @@ Ethernet-Adapter Ethernet:
             self.assertEqual(ran, ["configure", "simulate", "verify"])
             wl.main(["up", "demo"])  # it only starts now
             self.assertEqual(len(ran), 3)
-            wl.main(["simulate", "demo"])
-            wl.main(["verify", "demo"])
-            self.assertEqual(ran[3:], ["simulate", "verify"])
             wl.main(["up", "demo", "--redeploy"])
-            self.assertEqual(ran[5:], ["configure", "simulate", "verify"])
+            self.assertEqual(ran[3:], ["configure", "simulate", "verify"])
             self.assertEqual(wl.main(["up", "demo", "--scenario", str(source)]), 1)
+
+    def test_scenarios_are_found_by_name(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "SCENARIOS", Path(folder)), \
+                mock.patch.object(wl, "LABS", Path(folder) / "labs"):
+            folder = Path(folder)
+            with self.assertRaisesRegex(wl.LabError, "Clone wazuh-lab-scenario"):
+                wl.find_scenario("fim")
+            for name in ("poc/fim", "poc/web-attacks", "blog/web-shell", "custom/fim-windows"):
+                (folder / name).mkdir(parents=True)
+                write_scenario(folder / name)
+            for text, name in (("fim", "poc/fim"), ("poc/fim", "poc/fim"), ("web-attack", "poc/web-attacks"),
+                               ("blog", "blog/web-shell"), (str(folder / "poc/fim"), "poc/fim")):
+                self.assertEqual(wl.find_scenario(text), folder / name)
+            with self.assertRaisesRegex(wl.LabError, "blog/web-shell, poc/web-attacks"):
+                wl.find_scenario("web")
+            for text in ("nothing", ""):
+                with self.assertRaisesRegex(wl.LabError, "which has: .*poc/fim"):
+                    wl.find_scenario(text)
+            (folder / "labs/demo").mkdir(parents=True)
+            (folder / "labs/demo/lab.json").write_text("{}")
+            with self.assertRaisesRegex(wl.LabError, "is a lab.*--lab demo"):
+                wl.find_scenario("demo")
+
+    def test_simulate_and_verify_run_on_every_lab_that_suits(self):
+        ran, failing = [], set()
+
+        def ansible(lab, playbook, **_):
+            ran.append((lab["name"], playbook.removesuffix(".yml")))
+            if ran[-1] in failing:
+                raise wl.LabError("no")
+
+        def run(*arguments):
+            ran.clear()
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+                code = wl.main(list(arguments))
+            return code, errors.getvalue()
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(wl, "LABS", Path(folder) / "labs"), \
+                mock.patch.object(wl, "SCENARIOS", Path(folder) / "scenarios"), \
+                mock.patch.object(wl, "read_password", return_value="secret"), \
+                mock.patch.object(wl, "set_up_ansible"), mock.patch.object(wl, "ssh"), \
+                mock.patch.object(wl, "ansible", side_effect=ansible), mock.patch("sys.stdout"), \
+                mock.patch.object(wl, "running_machines") as running:
+            source = Path(folder) / "scenarios/poc/test"
+            source.mkdir(parents=True)
+            write_scenario(source, "agent = true")
+            for name, ref, agent in (("one", "v5.0.0", True), ("two", "v5.0.0", True),
+                                     ("alone", "v5.0.0", False), ("old", "v4.14.12", True),
+                                     ("off", "v5.0.0", True)):
+                demo = {**lab("aio", ref=ref, agent=agent), "name": name, "deployed": True}
+                (wl.LABS / name).mkdir(parents=True)
+                wl.save_lab(demo)
+            running.return_value = [f"wazuh-lab-{name}-{machine}" for name in ("one", "two", "alone", "old")
+                                    for machine in ("wazuh", "agent")]
+
+            self.assertIn("was not simulated", run("verify", "test")[1])
+            self.assertEqual(run("simulate", "tes", "--lab", "one")[0], 0)  # the start of its name
+            self.assertEqual(ran, [("one", "configure"), ("one", "simulate")])
+            self.assertTrue((wl.LABS / "one/scenarios/test/verify.yml").is_file())
+            self.assertEqual(run("verify", "test")[0], 0)
+            self.assertEqual(ran, [("one", "verify")])
+
+            # A failure does not stop the other labs, and a lab that failed is configured again.
+            failing.add(("two", "configure"))
+            code, errors = run("simulate", "test")
+            self.assertEqual((code, ran), (1, [("one", "simulate"), ("two", "configure")]))
+            self.assertIn("two: no", errors)
+            self.assertFalse(wl.lab_scenarios(wl.load_lab("two"))["test"]["configured"])
+            failing.clear()
+            (source / "new.txt").write_text("")
+            run("simulate", "test")
+            self.assertEqual(ran, [("one", "simulate"), ("two", "configure"), ("two", "simulate")])
+            self.assertTrue((wl.LABS / "two/scenarios/test/new.txt").is_file())
+            self.assertFalse((wl.LABS / "one/scenarios/test/new.txt").is_file())
+            self.assertEqual(len(wl.load_lab("two")["added_scenarios"]), 1)
+
+            for name, problem in (("alone", "needs a lab created with --agent"), ("old", "is for Wazuh 5.0"),
+                                  ("off", "wazuh-lab start off"), ("none", "no lab named")):
+                code, errors = run("simulate", "test", "--lab", name)
+                self.assertEqual((code, ran), (1, []))
+                self.assertIn(problem, errors)
+            running.return_value = []
+            self.assertIn("No lab is running", run("simulate", "test")[1])
+
+    def test_simulate_reads_labs_created_with_a_scenario(self):
+        """Their lab.json has only `scenario`, and they do not need its folder any more."""
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
+                mock.patch.object(wl, "SCENARIOS", Path(folder) / "missing"), \
+                mock.patch.object(wl, "running_labs") as running, mock.patch("builtins.print"), \
+                mock.patch.object(wl, "run_scenario") as run:
+            record = {"name": "mine", "title": "Mine", "guide": None, "source": "/gone", "configured": True}
+            demo = {**lab("aio"), "deployed": True, "scenario": record}
+            running.return_value = [demo]
+            self.assertEqual(wl.scenario_folder(demo, record), Path(folder) / "demo/scenario")
+            self.assertEqual(wl.main(["simulate", "mine"]), 0)
+            self.assertEqual(wl.main(["verify", "mine"]), 0)
+            self.assertEqual([call.args[2] for call in run.call_args_list], ["simulate", "verify"])
 
     def test_scenario_leaves_no_secrets_on_the_controller(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(wl, "LABS", Path(folder)), \
                 mock.patch.object(wl, "read_password", return_value="secret"), \
                 mock.patch.object(wl, "ssh") as ssh, mock.patch("builtins.print"), \
                 mock.patch.object(wl, "ansible", side_effect=wl.LabError("no")) as ansible:
-            demo = {**lab("aio"), "scenario": {"title": "Test"}}
+            demo = {**lab("aio"), "scenario": {"name": "test", "title": "Test"}}
             (Path(folder) / "demo/scenario").mkdir(parents=True)
             write_scenario(Path(folder) / "demo/scenario")
             with self.assertRaises(wl.LabError):
-                wl.run_scenario(demo, "verify")
+                wl.run_scenario(demo, demo["scenario"], "verify")
             ansible.assert_called_once_with(demo, "verify.yml", folder="scenario",
                                             inventory="../inventory/inventory.json")
             with tarfile.open(fileobj=io.BytesIO(ssh.call_args_list[0].kwargs["stdin"])) as archive:
